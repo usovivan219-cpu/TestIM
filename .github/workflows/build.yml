@@ -465,14 +465,35 @@ jobs:
             </div>
           </div>
           """
-          # Не сравниваем весь старый HTML-блок побайтно: форматирование исходника
-          # может отличаться. Заменяем только область плеера между стабильными
-          # соседними контейнерами, не затрагивая модалку и остальные вкладки.
-          player_start = html.find('<div id="player">')
-          player_end = html.find('<div id="toast">', player_start)
-          if player_start < 0 or player_end < 0:
-              raise SystemExit("ERROR: player container boundaries not found in source HTML")
-          html = html[:player_start] + new_player.strip() + "\\n" + html[player_end:]
+          # Находим div#player независимо от порядка атрибутов, кавычек и пробелов.
+          # Затем считаем вложенные div до парного закрывающего тега. Никакой
+          # зависимости от соседнего #toast / #modalBg больше нет.
+          player_open = re.search(
+              r"<\\s*div\\b(?=[^>]*\\bid\\s*=\\s*(['\\\"])player\\1)[^>]*>",
+              html, flags=re.I
+          )
+          if not player_open:
+              ids = re.findall(r"<\\s*div\\b[^>]*\\bid\\s*=\\s*(['\\\"])(.*?)\\1", html, flags=re.I)
+              raise SystemExit(
+                  "ERROR: div#player not found. Available div IDs: " +
+                  ", ".join(value for _, value in ids[:40])
+              )
+
+          depth = 0
+          player_end = None
+          div_tag_re = re.compile(r"<\\s*(/?)\\s*div\\b[^>]*>", flags=re.I)
+          for tag in div_tag_re.finditer(html, player_open.start()):
+              if tag.group(1):
+                  depth -= 1
+                  if depth == 0:
+                      player_end = tag.end()
+                      break
+              else:
+                  depth += 1
+
+          if player_end is None:
+              raise SystemExit("ERROR: div#player opening tag found, but matching </div> is missing")
+          html = html[:player_open.start()] + new_player.strip() + "\\n" + html[player_end:]
 
           css_start = html.find("#player{")
           css_end = html.find("body[data-tab] #toast", css_start)
