@@ -1,4 +1,5 @@
 name: VanyaFit APK
+
 on:
   push:
   workflow_dispatch:
@@ -8,17 +9,19 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
+
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
 
-      - name: Create project
+      - name: Create Android project and patch player
         run: |
-          set -e
+          set -euo pipefail
           J=app/src/main/java/com/vanya/vanyafit
           A=app/src/main/assets
           mkdir -p "$J" "$A"
@@ -43,8 +46,8 @@ jobs:
                   applicationId 'com.vanya.vanyafit'
                   minSdk 26
                   targetSdk 34
-                  versionCode 3
-                  versionName '2.2'
+                  versionCode 1
+                  versionName '2.1'
               }
           }
           EOF
@@ -52,6 +55,7 @@ jobs:
           cat > app/src/main/AndroidManifest.xml <<'EOF'
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
               <uses-permission android:name="android.permission.INTERNET"/>
+              <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS"/>
               <application
                   android:label="VanyaFit"
                   android:usesCleartextTraffic="true"
@@ -82,8 +86,7 @@ jobs:
 
           import android.service.notification.NotificationListenerService;
 
-          public class NotifyService extends NotificationListenerService {
-          }
+          public class NotifyService extends NotificationListenerService {}
           EOF
 
           cat > "$J/MainActivity.java" <<'EOF'
@@ -93,6 +96,7 @@ jobs:
           import android.content.ComponentName;
           import android.content.Context;
           import android.content.Intent;
+          import android.content.SharedPreferences;
           import android.graphics.Bitmap;
           import android.media.MediaMetadata;
           import android.media.session.MediaController;
@@ -104,541 +108,723 @@ jobs:
           import android.os.Looper;
           import android.provider.Settings;
           import android.util.Base64;
-          import android.webkit.ConsoleMessage;
           import android.webkit.JavascriptInterface;
+          import android.webkit.ValueCallback;
           import android.webkit.WebChromeClient;
           import android.webkit.WebSettings;
           import android.webkit.WebView;
           import android.webkit.WebViewClient;
+          import org.json.JSONObject;
           import java.io.ByteArrayOutputStream;
           import java.util.List;
-          import org.json.JSONObject;
 
           public class MainActivity extends Activity {
-              private WebView wv;
+              private WebView webView;
+              private ValueCallback<Uri[]> filePathCallback;
               private final Handler handler = new Handler(Looper.getMainLooper());
-              private MediaSessionManager msm;
-              private String lastCover = "";
-              private String lastTrackKey = "";
-              private MediaController activeCtrl = null;
+              private boolean autoLaunched = false;
+              private MediaController yandexController;
+              private String lastTrackPayload = "";
 
-              private final Runnable tick = new Runnable() {
-                  @Override
-                  public void run() {
-                      pushState();
-                      handler.postDelayed(this, 250);
+              private final Runnable pollTrack = new Runnable() {
+                  @Override public void run() {
+                      pushTrackState();
+                      handler.postDelayed(this, 1000);
                   }
               };
 
-              @Override
-              protected void onCreate(Bundle b) {
-                  super.onCreate(b);
-                  wv = new WebView(this);
-                  WebSettings s = wv.getSettings();
-                  s.setJavaScriptEnabled(true);
-                  s.setDomStorageEnabled(true);
-                  s.setAllowFileAccess(true);
-                  s.setMediaPlaybackRequiresUserGesture(false);
-                  wv.setWebViewClient(new WebViewClient());
-                  wv.setWebChromeClient(new WebChromeClient() {
-                      @Override
-                      public boolean onConsoleMessage(ConsoleMessage cm) {
-                          return true;
+              @Override protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  webView = new WebView(this);
+                  setContentView(webView);
+
+                  WebSettings ws = webView.getSettings();
+                  ws.setJavaScriptEnabled(true);
+                  ws.setDomStorageEnabled(true);
+                  ws.setAllowFileAccess(true);
+                  ws.setMediaPlaybackRequiresUserGesture(false);
+
+                  webView.addJavascriptInterface(new Bridge(), "VanyaFitNative");
+                  webView.setWebViewClient(new WebViewClient() {
+                      @Override public void onPageFinished(WebView view, String url) {
+                          pushTrackState();
+                          maybeAutoLaunch();
                       }
                   });
-                  wv.addJavascriptInterface(new Bridge(), "AndroidMusic");
-                  setContentView(wv);
-                  msm = (MediaSessionManager) getSystemService(Context.MEDIA_SESSION_SERVICE);
-                  wv.loadUrl("file:///android_asset/index.html");
+
+                  // Оставлен chooser для существующего импорта изображений/JSON приложения.
+                  // Музыкальный input и доступ к микрофону в плеере удалены.
+                  webView.setWebChromeClient(new WebChromeClient() {
+                      @Override public boolean onShowFileChooser(
+                              WebView view, ValueCallback<Uri[]> cb, FileChooserParams params) {
+                          if (filePathCallback != null) filePathCallback.onReceiveValue(null);
+                          filePathCallback = cb;
+                          try {
+                              startActivityForResult(params.createIntent(), 101);
+                              return true;
+                          } catch (Exception e) {
+                              filePathCallback = null;
+                              cb.onReceiveValue(null);
+                              return false;
+                          }
+                      }
+                  });
+                  webView.loadUrl("file:///android_asset/index.html");
               }
 
-              @Override
-              protected void onResume() {
+              @Override protected void onResume() {
                   super.onResume();
-                  handler.removeCallbacks(tick);
-                  handler.post(tick);
+                  handler.removeCallbacks(pollTrack);
+                  handler.post(pollTrack);
               }
 
-              @Override
-              protected void onPause() {
+              @Override protected void onPause() {
+                  handler.removeCallbacks(pollTrack);
                   super.onPause();
-                  handler.removeCallbacks(tick);
               }
 
-              private MediaController findController() {
-                  try {
-                      ComponentName cn = new ComponentName(this, NotifyService.class);
-                      List<MediaController> list = msm.getActiveSessions(cn);
-                      if (list == null || list.isEmpty()) return null;
-                      for (MediaController mc : list) {
-                          if (mc.getPackageName().contains("yandex.music")) return mc;
-                      }
-                      return list.get(0);
-                  } catch (Throwable t) {
-                      return null;
-                  }
+              private String quote(String value) {
+                  return JSONObject.quote(value == null ? "" : value);
               }
 
-              private String bitmapToBase64(Bitmap bmp) {
-                  if (bmp == null) return "";
+              private String artworkData(MediaMetadata md) {
+                  if (md == null) return "";
+                  Bitmap bitmap = null;
                   try {
-                      int max = 240;
-                      int w = bmp.getWidth(), h = bmp.getHeight();
-                      if (w > max || h > max) {
-                          float scale = Math.min((float) max / w, (float) max / h);
-                          bmp = Bitmap.createScaledBitmap(bmp, Math.max(1, Math.round(w * scale)), Math.max(1, Math.round(h * scale)), true);
+                      bitmap = md.getBitmap(MediaMetadata.METADATA_KEY_ART);
+                      if (bitmap == null) bitmap = md.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART);
+                      if (bitmap == null) bitmap = md.getBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON);
+                      if (bitmap == null) return "";
+                      int max = 512;
+                      Bitmap scaled = bitmap;
+                      if (bitmap.getWidth() > max || bitmap.getHeight() > max) {
+                          float ratio = Math.min((float) max / bitmap.getWidth(),
+                                                 (float) max / bitmap.getHeight());
+                          scaled = Bitmap.createScaledBitmap(bitmap,
+                                  Math.max(1, Math.round(bitmap.getWidth() * ratio)),
+                                  Math.max(1, Math.round(bitmap.getHeight() * ratio)), true);
                       }
-                      ByteArrayOutputStream baos = new ByteArrayOutputStream();
-                      bmp.compress(Bitmap.CompressFormat.JPEG, 82, baos);
-                      return "data:image/jpeg;base64," + Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP);
-                  } catch (Throwable t) {
+                      ByteArrayOutputStream out = new ByteArrayOutputStream();
+                      scaled.compress(Bitmap.CompressFormat.JPEG, 78, out);
+                      if (scaled != bitmap) scaled.recycle();
+                      return "data:image/jpeg;base64," + Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP);
+                  } catch (Exception ignored) {
                       return "";
                   }
               }
 
-              private void pushState() {
+              private void pushTrackState() {
+                  String title = "";
+                  String artist = "";
+                  String art = "";
+                  boolean playing = false;
                   try {
-                      activeCtrl = findController();
-                      boolean playing = false;
-                      String title = "";
-                      String artist = "";
-                      if (activeCtrl != null) {
-                          PlaybackState ps = activeCtrl.getPlaybackState();
-                          playing = ps != null && ps.getState() == PlaybackState.STATE_PLAYING;
-                          MediaMetadata md = activeCtrl.getMetadata();
-                          if (md != null) {
-                              title = md.getString(MediaMetadata.METADATA_KEY_TITLE);
-                              artist = md.getString(MediaMetadata.METADATA_KEY_ARTIST);
-                              String key = (artist == null ? "" : artist) + "|" + (title == null ? "" : title);
-                              if (!key.equals(lastTrackKey)) {
-                                  lastTrackKey = key;
-                                  Bitmap art = md.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART);
-                                  if (art == null) art = md.getBitmap(MediaMetadata.METADATA_KEY_ART);
-                                  lastCover = bitmapToBase64(art);
+                      MediaSessionManager msm = (MediaSessionManager) getSystemService(Context.MEDIA_SESSION_SERVICE);
+                      if (msm != null) {
+                          List<MediaController> sessions =
+                                  msm.getActiveSessions(new ComponentName(this, NotifyService.class));
+                          yandexController = null;
+                          for (MediaController mc : sessions) {
+                              if (!"ru.yandex.music".equals(mc.getPackageName())) continue;
+                              yandexController = mc;
+                              MediaMetadata md = mc.getMetadata();
+                              if (md != null) {
+                                  title = md.getString(MediaMetadata.METADATA_KEY_TITLE);
+                                  artist = md.getString(MediaMetadata.METADATA_KEY_ARTIST);
+                                  art = artworkData(md);
+                              }
+                              PlaybackState ps = mc.getPlaybackState();
+                              playing = ps != null && ps.getState() == PlaybackState.STATE_PLAYING;
+                              break;
+                          }
+                      }
+                  } catch (SecurityException ignored) {
+                      title = "Включи доступ к уведомлениям";
+                      artist = "";
+                  } catch (Exception ignored) {
+                      // Ошибка MediaSession не должна останавливать WebView или остальные вкладки.
+                  }
+
+                  final String safeTitle = title == null ? "" : title;
+                  final String safeArtist = artist == null ? "" : artist;
+                  final String safeArt = art == null ? "" : art;
+                  final boolean isPlaying = playing;
+                  final String payload = safeTitle + "|" + safeArtist + "|" + isPlaying + "|" + safeArt.hashCode();
+                  if (payload.equals(lastTrackPayload)) return;
+                  lastTrackPayload = payload;
+
+                  handler.post(() -> {
+                      if (webView != null) {
+                          try {
+                              String js = "if(window.onNativeTrack)window.onNativeTrack("
+                                      + quote(safeTitle) + "," + quote(safeArtist) + ","
+                                      + quote(safeArt) + "," + isPlaying + ");";
+                              webView.evaluateJavascript(js, null);
+                          } catch (Exception ignored) {}
+                      }
+                  });
+              }
+
+              private MediaController currentController() {
+                  try {
+                      MediaSessionManager msm = (MediaSessionManager) getSystemService(Context.MEDIA_SESSION_SERVICE);
+                      if (msm != null) {
+                          for (MediaController mc : msm.getActiveSessions(
+                                  new ComponentName(this, NotifyService.class))) {
+                              if ("ru.yandex.music".equals(mc.getPackageName())) {
+                                  yandexController = mc;
+                                  return mc;
                               }
                           }
                       }
-                      JSONObject o = new JSONObject();
-                      o.put("playing", playing);
-                      o.put("title", title == null ? "" : title);
-                      o.put("artist", artist == null ? "" : artist);
-                      o.put("cover", lastCover);
-                      String payload = JSONObject.quote(o.toString());
-                      String js = "if(window.__onAndroidMusic){window.__onAndroidMusic(" + payload + ");}";
-                      wv.evaluateJavascript(js, null);
-                  } catch (Throwable ignored) {}
+                  } catch (Exception ignored) {}
+                  return yandexController;
+              }
+
+              private void sendKey(int key) {
+                  handler.post(() -> {
+                      try {
+                          MediaController mc = currentController();
+                          if (mc == null) {
+                              openNotificationSettingsInternal();
+                              return;
+                          }
+                          MediaController.TransportControls controls = mc.getTransportControls();
+                          if (key == 0) controls.play();
+                          else if (key == 1) controls.pause();
+                          else if (key == 2) controls.skipToNext();
+                          else if (key == 3) controls.skipToPrevious();
+                      } catch (Exception ignored) {}
+                      pushTrackState();
+                  });
+              }
+
+              private void togglePlayback() {
+                  handler.post(() -> {
+                      try {
+                          MediaController mc = currentController();
+                          if (mc == null) {
+                              openNotificationSettingsInternal();
+                              return;
+                          }
+                          PlaybackState ps = mc.getPlaybackState();
+                          boolean isPlaying = ps != null && ps.getState() == PlaybackState.STATE_PLAYING;
+                          if (isPlaying) mc.getTransportControls().pause();
+                          else mc.getTransportControls().play();
+                      } catch (Exception ignored) {}
+                      handler.postDelayed(this::pushTrackState, 250);
+                  });
+              }
+
+              private void openNotificationSettingsInternal() {
+                  try {
+                      startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS));
+                  } catch (Exception ignored) {}
+              }
+
+              private void openPlaylistUri(String raw) {
+                  if (raw == null) return;
+                  String url = raw.trim();
+                  int idx = url.indexOf("https://");
+                  if (idx < 0) return;
+                  url = url.substring(idx).split("\\s+")[0];
+                  try {
+                      Intent view = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+                      try {
+                          startActivity(new Intent(view).setPackage("ru.yandex.music"));
+                      } catch (Exception e) {
+                          startActivity(view);
+                      }
+                  } catch (Exception ignored) {}
+              }
+
+              private void maybeAutoLaunch() {
+                  if (autoLaunched) return;
+                  SharedPreferences sp = getPreferences(MODE_PRIVATE);
+                  if (!sp.getBoolean("auto_playlist", true)) return;
+                  String url = sp.getString("playlist_url", "").trim();
+                  if (url.isEmpty()) return;
+                  autoLaunched = true;
+                  openPlaylistUri(url);
               }
 
               public class Bridge {
-                  @JavascriptInterface
-                  public void playPause() {
+                  @JavascriptInterface public void savePlaylist(String url, boolean autoPlay) {
+                      getPreferences(MODE_PRIVATE).edit()
+                              .putString("playlist_url", url == null ? "" : url.trim())
+                              .putBoolean("auto_playlist", autoPlay).apply();
+                  }
+                  @JavascriptInterface public String getPlaylistUrl() {
+                      return getPreferences(MODE_PRIVATE).getString("playlist_url", "");
+                  }
+                  @JavascriptInterface public boolean getAutoPlaylist() {
+                      return getPreferences(MODE_PRIVATE).getBoolean("auto_playlist", true);
+                  }
+                  @JavascriptInterface public void openPlaylistNow(String url) {
+                      autoLaunched = true;
+                      handler.post(() -> openPlaylistUri(url));
+                  }
+                  @JavascriptInterface public void playPause() { togglePlayback(); }
+                  @JavascriptInterface public void next() { sendKey(2); }
+                  @JavascriptInterface public void prev() { sendKey(3); }
+                  @JavascriptInterface public void openUrl(String url) {
                       handler.post(() -> {
                           try {
-                              if (activeCtrl == null) activeCtrl = findController();
-                              if (activeCtrl == null) return;
-                              PlaybackState ps = activeCtrl.getPlaybackState();
-                              if (ps != null && ps.getState() == PlaybackState.STATE_PLAYING) {
-                                  activeCtrl.getTransportControls().pause();
-                              } else {
-                                  activeCtrl.getTransportControls().play();
-                              }
-                          } catch (Throwable ignored) {}
+                              Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+                              startActivity(intent);
+                          } catch (Exception ignored) {}
                       });
                   }
+                  @JavascriptInterface public void openNotificationSettings() {
+                      handler.post(() -> openNotificationSettingsInternal());
+                  }
+              }
 
-                  @JavascriptInterface
-                  public void next() {
-                      handler.post(() -> {
-                          try {
-                              if (activeCtrl == null) activeCtrl = findController();
-                              if (activeCtrl != null) activeCtrl.getTransportControls().skipToNext();
-                          } catch (Throwable ignored) {}
-                      });
+              @Override protected void onActivityResult(int req, int res, Intent data) {
+                  super.onActivityResult(req, res, data);
+                  if (req == 101 && filePathCallback != null) {
+                      Uri[] results = null;
+                      try { results = WebChromeClient.FileChooserParams.parseResult(res, data); }
+                      catch (Exception ignored) {}
+                      filePathCallback.onReceiveValue(results);
+                      filePathCallback = null;
                   }
+              }
 
-                  @JavascriptInterface
-                  public void prev() {
-                      handler.post(() -> {
-                          try {
-                              if (activeCtrl == null) activeCtrl = findController();
-                              if (activeCtrl != null) activeCtrl.getTransportControls().skipToPrevious();
-                          } catch (Throwable ignored) {}
-                      });
+              @Override protected void onDestroy() {
+                  handler.removeCallbacks(pollTrack);
+                  if (webView != null) {
+                      webView.removeJavascriptInterface("VanyaFitNative");
+                      webView.destroy();
+                      webView = null;
                   }
-
-                  @JavascriptInterface
-                  public void openUrl(String url) {
-                      handler.post(() -> {
-                          try {
-                              Intent i = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
-                              i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                              startActivity(i);
-                          } catch (Throwable ignored) {}
-                      });
-                  }
-
-                  @JavascriptInterface
-                  public void openNotificationSettings() {
-                      handler.post(() -> {
-                          try {
-                              Intent i = new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS);
-                              i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                              startActivity(i);
-                          } catch (Throwable ignored) {}
-                      });
-                  }
+                  super.onDestroy();
               }
           }
           EOF
 
-      - name: Patch HTML with Yandex Wave Player v3
-        run: |
           python3 - <<'PY'
           from pathlib import Path
+          import re
 
-          src_path = Path("VanyaFit2.0_2.html")
-          dst_path = Path("app/src/main/assets/index.html")
-          src = src_path.read_text(encoding="utf-8")
+          source = Path("VanyaFit2.0_2.html")
+          if not source.exists():
+              raise SystemExit("ERROR: VanyaFit2.0_2.html not found in repository root")
+          html = source.read_text(encoding="utf-8")
 
-          error_guard = """<script>
-          (function(){
-            function showErr(msg){
-              try{
-                var el=document.getElementById('vfErrBox');
-                if(!el){
-                  el=document.createElement('div');
-                  el.id='vfErrBox';
-                  el.style.cssText='position:fixed;left:10px;right:10px;top:10px;z-index:9999;background:#2a0b0e;color:#ffd2d7;border:1px solid #ff5c6c;border-radius:12px;padding:10px 12px;font:12px/1.4 monospace;white-space:pre-wrap;max-height:35vh;overflow:auto';
-                  (document.body||document.documentElement).appendChild(el);
-                }
-                el.textContent='VanyaFit JS Error: '+msg;
-              }catch(e){}
-            }
-            window.addEventListener('error',function(e){
-              showErr((e.message||'Error')+' @ '+(e.filename||'')+':'+(e.lineno||0));
-            });
-            window.addEventListener('unhandledrejection',function(e){
-              showErr(String(e.reason||'Promise rejection'));
-            });
-          })();
-          </script>"""
-
-          if "</head>" in src:
-              src = src.replace("</head>", error_guard + "\n</head>", 1)
-
-          new_css = """
-          /* ===== Yandex Wave Player v3 ===== */
-          #player{position:fixed;left:8px;right:8px;bottom:calc(var(--nav-h) + env(safe-area-inset-bottom,0px) + 8px);max-width:564px;margin:0 auto;height:78px;border-radius:22px;background:rgba(16,16,22,.94);border:1px solid rgba(255,255,255,.12);overflow:hidden;z-index:45;display:none;color:#fff;backdrop-filter:blur(16px);box-shadow:0 12px 32px rgba(0,0,0,.45)}
-          body[data-tab=homeTab] #player,body[data-tab=gymTab] #player,#player.full{display:block}
-          #player canvas{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
-          #player .bar-ui{position:absolute;inset:0;display:flex;align-items:center;gap:9px;padding:0 11px;z-index:2}
-          #pCover{width:52px;height:52px;border-radius:14px;object-fit:cover;background:rgba(255,255,255,.08);flex:0 0 auto;border:1px solid rgba(255,255,255,.18);cursor:pointer}
-          #player .meta{flex:1;min-width:0;cursor:pointer}
-          #player .name{font-weight:800;font-size:13.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-          #player .artist{font-size:11.5px;color:rgba(255,255,255,.72);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px}
-          #player .btns-row{display:flex;align-items:center;gap:6px}
-          #player .ctrl-btn{width:38px;height:38px;border-radius:50%;border:0;background:rgba(255,255,255,.13);color:#fff;font-size:15px;flex:0 0 auto;display:flex;align-items:center;justify-content:center}
-          #player .ctrl-btn.on{background:#fed42b;color:#000}
-          #player .full-only{display:none}
-          #player.full{inset:0;max-width:none;height:auto;border-radius:0;background:#07070d;z-index:75;border:0;box-shadow:none}
-          #player.full .bar-ui{inset:auto 0 calc(env(safe-area-inset-bottom,0px) + 28px) 0;height:auto;flex-direction:column;gap:18px;padding:0 24px}
-          #player.full #pCover{width:176px;height:176px;border-radius:28px;box-shadow:0 22px 60px rgba(0,0,0,.65)}
-          #player.full .meta{text-align:center;width:100%}
-          #player.full .name{font-size:22px}
-          #player.full .artist{font-size:15px;margin-top:5px}
-          #player.full .btns-row{display:flex;align-items:center;justify-content:center;gap:14px}
-          #player.full .ctrl-btn{width:54px;height:54px;font-size:20px}
-          #player.full #pPlay{width:70px;height:70px;font-size:25px}
-          #player.full .full-only{display:flex}
-          #pClose{display:none;position:absolute;top:calc(env(safe-area-inset-top,0px) + 16px);right:16px;z-index:5}
-          #player.full #pClose{display:flex}
-          </style>"""
-
-          if "</style>" not in src:
-              raise RuntimeError("Missing </style> in VanyaFit2.0_2.html")
-          src = src.replace("</style>", new_css, 1)
-
-          new_player_html = """<div id="player">
-            <canvas id="waveCanvas"></canvas>
-            <button id="pClose" class="ctrl-btn" aria-label="Свернуть">✕</button>
-            <div class="bar-ui">
-              <img id="pCover" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' fill='%231d1d26'/%3E%3Ccircle cx='32' cy='32' r='17' fill='%23fed42b' opacity='.9'/%3E%3Ccircle cx='32' cy='32' r='5' fill='%230d0d12'/%3E%3C/svg%3E" alt="">
-              <div class="meta" id="pMeta">
-                <div class="name" id="trackName">Моя волна</div>
-                <div class="artist" id="trackArtist">Нажми, чтобы открыть плейлист</div>
+          old_player = (
+              '<div id="player"><canvas></canvas><div class="bar-ui">'
+              '<div class="name" id="trackName">Моя волна: выбери музыку</div>'
+              '<button id="pPick" aria-label="Выбрать треки">♫</button>'
+              '<button id="pPlay" aria-label="Пуск и пауза">▶</button>'
+              '<button id="pNext" aria-label="Следующий">⏭</button>'
+              '<button id="pMic" aria-label="Микрофон">🎙</button>'
+              '<button id="pFull" aria-label="Развернуть">⤢</button>'
+              '</div><input type="file" id="pFiles" accept="audio/*" multiple hidden></div>'
+          )
+          new_player = """
+          <div id="player" aria-label="Плеер Яндекс Музыки">
+            <canvas id="playerVisual" aria-hidden="true"></canvas>
+            <div class="player-glow" aria-hidden="true"></div>
+            <div class="player-mini">
+              <img class="player-cover" id="trackCover" alt="Обложка трека"/>
+              <div class="player-meta">
+                <div class="player-title" id="trackName">Яндекс Музыка</div>
+                <div class="player-artist" id="trackArtist">Ожидание воспроизведения</div>
               </div>
-              <div class="btns-row">
-                <button id="pPrev" class="ctrl-btn full-only" aria-label="Предыдущий">⏮</button>
-                <button id="pPlay" class="ctrl-btn" aria-label="Пуск/Пауза">▶</button>
-                <button id="pNext" class="ctrl-btn" aria-label="Следующий">⏭</button>
-                <button id="pPick" class="ctrl-btn" aria-label="Плейлист">♫</button>
-              </div>
+              <button id="pPrev" type="button" aria-label="Предыдущий трек">⏮</button>
+              <button id="pPlay" type="button" aria-label="Пуск или пауза">▶</button>
+              <button id="pNext" type="button" aria-label="Следующий трек">⏭</button>
+              <button id="pPlaylist" type="button" aria-label="Плейлист и настройки">♫</button>
+              <button id="pFull" type="button" aria-label="Развернуть плеер">⤢</button>
             </div>
-          </div>"""
+            <div class="player-full">
+              <div class="player-full-top">
+                <button id="pPlaylistFull" type="button" aria-label="Плейлист и настройки">♫</button>
+                <div class="player-service-label">ЯНДЕКС МУЗЫКА</div>
+                <button id="pCloseFull" type="button" aria-label="Свернуть плеер">✕</button>
+              </div>
+              <div class="visual-stage">
+                <div class="visual-orbit orbit-one"></div>
+                <div class="visual-orbit orbit-two"></div>
+                <div class="visual-orbit orbit-three"></div>
+                <div class="visualizer-bars" id="visualizerBars" aria-hidden="true"></div>
+                <div class="cover-halo"></div>
+                <img class="player-cover-large" id="trackCoverLarge" alt="Обложка трека"/>
+              </div>
+              <div class="player-full-meta">
+                <div class="player-full-title" id="trackNameFull">Яндекс Музыка</div>
+                <div class="player-full-artist" id="trackArtistFull">Ожидание воспроизведения</div>
+              </div>
+              <div class="player-full-controls">
+                <button id="pPrevFull" type="button" aria-label="Предыдущий трек">⏮</button>
+                <button id="pPlayFull" class="main-play" type="button" aria-label="Пуск или пауза">▶</button>
+                <button id="pNextFull" type="button" aria-label="Следующий трек">⏭</button>
+              </div>
+              <div class="player-full-foot">Визуализация ритма • VanyaFit</div>
+            </div>
+          </div>
+          """
+          if old_player not in html:
+              raise SystemExit("ERROR: old player HTML marker not found; source file differs")
+          html = html.replace(old_player, new_player.strip(), 1)
 
-          p_start = src.find('<div id="player">')
-          toast_pos = src.find('<div id="toast">', p_start if p_start != -1 else 0)
-          if p_start == -1 or toast_pos == -1:
-              raise RuntimeError("Missing #player or #toast block in VanyaFit2.0_2.html")
-          src = src[:p_start] + new_player_html + "\n" + src[toast_pos:]
+          css_start = html.find("#player{")
+          css_end = html.find("body[data-tab] #toast", css_start)
+          if css_start < 0 or css_end < 0:
+              raise SystemExit("ERROR: player CSS markers not found")
+          player_css = r"""
+          #player{
+            --p1:#ff4d78;--p2:#ff9b54;--p3:#8b5cf6;--p4:#39c6ff;
+            position:fixed;left:8px;right:8px;bottom:calc(var(--nav-h) + env(safe-area-inset-bottom,0px) + 8px);
+            max-width:564px;margin:0 auto;height:82px;border-radius:22px;overflow:hidden;z-index:45;
+            display:none;color:#fff;background:rgba(15,13,22,.94);border:1px solid rgba(255,255,255,.1);
+            box-shadow:0 12px 40px rgba(0,0,0,.38);isolation:isolate
+          }
+          body[data-tab=homeTab] #player,body[data-tab=gymTab] #player,#player.full{display:block}
+          body.kb #player{display:none}
+          body[data-tab=homeTab],body[data-tab=gymTab]{padding-bottom:calc(var(--nav-h) + 120px)}
+          #player canvas{position:absolute;inset:0;width:100%;height:100%;z-index:-2;opacity:.72}
+          #player .player-glow{position:absolute;inset:-40%;z-index:-1;pointer-events:none;background:
+            radial-gradient(ellipse at 12% 50%,color-mix(in srgb,var(--p1) 28%,transparent),transparent 42%),
+            radial-gradient(ellipse at 90% 30%,color-mix(in srgb,var(--p3) 24%,transparent),transparent 44%)}
+          #player .player-mini{position:absolute;inset:0;display:flex;align-items:center;gap:8px;padding:8px}
+          #player .player-cover{width:58px;height:58px;flex:0 0 58px;object-fit:cover;border-radius:14px;background:linear-gradient(135deg,var(--p1),var(--p3));box-shadow:0 4px 18px rgba(0,0,0,.35)}
+          #player .player-meta{min-width:0;flex:1}
+          #player .player-title,#player .player-artist{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+          #player .player-title{font-size:13px;font-weight:800;color:#fff}
+          #player .player-artist{font-size:11px;color:rgba(255,255,255,.67);margin-top:4px}
+          #player button{width:36px;height:36px;flex:0 0 36px;border:0;border-radius:50%;background:rgba(255,255,255,.11);color:#fff;font-size:16px;display:grid;place-items:center;padding:0}
+          #player button:active{transform:scale(.92)}
+          #player button.on{background:rgba(255,255,255,.24);color:#fff}
+          #player.full{inset:0;left:0;right:0;bottom:0;max-width:none;height:auto;border:0;border-radius:0;background:#08080d;z-index:70}
+          #player .player-full{display:none}
+          #player.full .player-mini{display:none}
+          #player.full .player-full{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;
+            padding:calc(env(safe-area-inset-top,0px) + 14px) 24px calc(env(safe-area-inset-bottom,0px) + 28px);overflow:hidden}
+          #player.full .player-glow{inset:-15%;opacity:.9;filter:blur(20px)}
+          #player .player-full-top{width:100%;max-width:520px;display:flex;align-items:center;justify-content:space-between}
+          #player .player-full-top button{background:rgba(255,255,255,.09);font-size:19px}
+          #player .player-service-label{font-size:10px;letter-spacing:3px;color:rgba(255,255,255,.52);font-weight:800}
+          #player .visual-stage{position:relative;width:min(76vw, min(430px, 43vh));aspect-ratio:1;margin:auto 0 20px;display:grid;place-items:center;flex:0 1 auto}
+          #player .player-cover-large{width:58%;height:58%;object-fit:cover;border-radius:22px;z-index:3;box-shadow:0 18px 70px rgba(0,0,0,.55);background:linear-gradient(135deg,var(--p1),var(--p3))}
+          #player .cover-halo{position:absolute;width:66%;height:66%;border-radius:50%;background:conic-gradient(from 0deg,var(--p1),var(--p2),var(--p3),var(--p4),var(--p1));filter:blur(34px);opacity:.48;animation:coverBreath 5s ease-in-out infinite}
+          #player .visual-orbit{position:absolute;border:1px solid rgba(255,255,255,.2);border-radius:50%;inset:5%;box-shadow:0 0 24px color-mix(in srgb,var(--p1) 24%,transparent),inset 0 0 22px rgba(255,255,255,.035)}
+          #player .orbit-one{inset:2%;border-style:dashed;animation:orbitSpin 34s linear infinite}
+          #player .orbit-two{inset:10%;border-color:color-mix(in srgb,var(--p2) 45%,transparent);animation:orbitSpin 26s linear infinite reverse}
+          #player .orbit-three{inset:17%;border-color:color-mix(in srgb,var(--p3) 52%,transparent);animation:orbitSpin 19s linear infinite}
+          #player .visualizer-bars{position:absolute;inset:0;border-radius:50%;z-index:2;pointer-events:none}
+          #player .visualizer-bars i{position:absolute;left:50%;top:0;width:3px;height:9%;border-radius:4px;transform-origin:50% calc(100% + min(38vw,215px));background:linear-gradient(to top,var(--p1),var(--p2));opacity:.78;box-shadow:0 0 9px var(--p1)}
+          #player .player-full-meta{width:100%;max-width:520px;text-align:center;margin:0 0 20px}
+          #player .player-full-title{font-size:21px;font-weight:850;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+          #player .player-full-artist{font-size:14px;color:rgba(255,255,255,.62);margin-top:7px}
+          #player .player-full-controls{display:flex;align-items:center;justify-content:center;gap:30px}
+          #player .player-full-controls button{width:52px;height:52px;flex-basis:52px;font-size:23px;background:rgba(255,255,255,.1)}
+          #player .player-full-controls .main-play{width:68px;height:68px;flex-basis:68px;background:#fff;color:#111;font-size:26px}
+          #player .player-full-foot{font-size:10px;letter-spacing:1px;color:rgba(255,255,255,.32);margin-top:24px}
+          @keyframes orbitSpin{to{transform:rotate(360deg)}}
+          @keyframes coverBreath{0%,100%{transform:scale(.92);opacity:.34}50%{transform:scale(1.08);opacity:.62}}
+          @media(max-height:650px){
+            #player.full .visual-stage{width:min(54vw,250px);margin:14px 0}
+            #player .player-full-title{font-size:18px}
+            #player .player-full-controls button{width:46px;height:46px;flex-basis:46px}
+            #player .player-full-controls .main-play{width:58px;height:58px;flex-basis:58px}
+          }
+          """
+          html = html[:css_start] + player_css + "\n" + html[css_end:]
 
-          new_wave_js = """(function wave(){
-            var box=document.getElementById('player'),
-                cv=document.getElementById('waveCanvas'),
-                c=cv&&cv.getContext('2d');
-            if(!box||!cv||!c)return;
+          wave_start = html.find("(function wave(){")
+          wave_end = html.find("S.knee=null;", wave_start)
+          if wave_start < 0 or wave_end < 0:
+              raise SystemExit("ERROR: visualizer script markers not found")
 
-            var playing=false, title='', artist='', cover='';
-            var palette=[38, 320, 195];
-            var bpm=124, raf=0, lastNow=performance.now(), beatPhase=0, hueShift=0;
-            var kickEnv=0, snareEnv=0, hatEnv=0;
-
+          new_wave = r"""
+          (function wave(){
+            'use strict';
+            var box=document.getElementById('player');
+            var cv=document.getElementById('playerVisual');
+            var c=cv.getContext('2d');
+            var raf=0,last=0,elapsed=0,playing=false,trackTitle='',trackArtist='',coverUrl='';
+            var envelope=0,kick=0,phase=0,beat=0;
+            var palette=['rgb(255,77,120)','rgb(255,155,84)','rgb(139,92,246)','rgb(57,198,255)'];
+            var fallback=palette.slice(),targetPalette=palette.slice();
+            var bpm=112,beatDuration=60/bpm;
+            var native=window.VanyaFitNative||null;
+            var LS_PL='vanyafit_ym_playlist',LS_AUTO='vanyafit_ym_auto';
+            var bars=document.getElementById('visualizerBars');
             function $(id){return document.getElementById(id);}
+            function safeCall(fn){try{if(native&&typeof native[fn]==='function')native[fn]();}catch(e){}}
+            function esc(v){return String(v||'').replace(/[&<>"']/g,function(ch){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch];});}
+            function getPlaylist(){
+              try{return native&&native.getPlaylistUrl?native.getPlaylistUrl():(localStorage.getItem(LS_PL)||'');}
+              catch(e){return '';}
+            }
+            function getAuto(){
+              try{return native&&native.getAutoPlaylist?!!native.getAutoPlaylist():localStorage.getItem(LS_AUTO)!=='0';}
+              catch(e){return true;}
+            }
+            function savePlaylist(url,auto){
+              try{if(native&&native.savePlaylist)native.savePlaylist(url,!!auto);}catch(e){}
+              try{localStorage.setItem(LS_PL,url);localStorage.setItem(LS_AUTO,auto?'1':'0');}catch(e){}
+            }
+            function openPlaylist(){
+              var url=getPlaylist();
+              if(!url){openPlaylistModal();return;}
+              try{
+                if(native&&native.openPlaylistNow){native.openPlaylistNow(url);return;}
+                if(native&&native.openUrl){native.openUrl(url);return;}
+                window.location.href=url;
+              }catch(e){toast('Не удалось открыть плейлист');}
+            }
+            function openPlaylistModal(){
+              var cur=getPlaylist(),auto=getAuto();
+              openModal('<h3>Плейлист Яндекс Музыки</h3>'+
+                '<label class="lbl">Ссылка на плейлист</label>'+
+                '<input type="url" id="ymPlaylistInp" value="'+esc(cur)+'" placeholder="https://music.yandex.ru/users/.../playlists/..."/>'+
+                '<div class="kv"><span>Автозапуск при входе</span><input type="checkbox" id="ymAutoChk" '+(auto?'checked':'')+'/></div>'+
+                '<div class="btn-row" style="margin-top:14px">'+
+                '<button class="btn" id="ymSaveOpen">Сохранить и открыть</button>'+
+                '<button class="btn ghost" id="ymNotificationSettings">Доступ к уведомлениям</button>'+
+                '<button class="btn ghost" id="ymClose">Закрыть</button></div>');
+              $('ymSaveOpen').onclick=function(){
+                var url=$('ymPlaylistInp').value.trim(),a=$('ymAutoChk').checked;
+                if(url&&!/^https:\/\/music\.yandex\./i.test(url)){toast('Нужна ссылка music.yandex');return;}
+                savePlaylist(url,a);closeModal();if(url)openPlaylist();
+              };
+              $('ymNotificationSettings').onclick=function(){safeCall('openNotificationSettings');};
+              $('ymClose').onclick=closeModal;
+            }
+            function setCover(src){
+              var a=$('trackCover'),b=$('trackCoverLarge');
+              if(src){
+                a.src=src;b.src=src;
+                extractPalette(src);
+              }else{
+                a.removeAttribute('src');b.removeAttribute('src');
+                targetPalette=fallback.slice();
+              }
+            }
+            function extractPalette(src){
+              var im=new Image();
+              im.onload=function(){
+                try{
+                  var x=document.createElement('canvas'),cx=x.getContext('2d',{willReadFrequently:true});
+                  x.width=24;x.height=24;cx.drawImage(im,0,0,24,24);
+                  var pixels=cx.getImageData(0,0,24,24).data,clusters=[];
+                  for(var i=0;i<pixels.length;i+=16){
+                    var r=pixels[i],g=pixels[i+1],b=pixels[i+2],a=pixels[i+3];
+                    if(a<100)continue;
+                    var max=Math.max(r,g,b),min=Math.min(r,g,b),sat=max?((max-min)/max):0;
+                    if(max<35||sat<.18)continue;
+                    clusters.push({r:r,g:g,b:b,w:sat*(max/255)});
+                  }
+                  if(!clusters.length){targetPalette=fallback.slice();return;}
+                  clusters.sort(function(a,b){return b.w-a.w;});
+                  var picked=[];
+                  clusters.forEach(function(q){
+                    if(picked.length>=4)return;
+                    if(!picked.some(function(z){return Math.abs(z.r-q.r)+Math.abs(z.g-q.g)+Math.abs(z.b-q.b)<85;}))picked.push(q);
+                  });
+                  while(picked.length<4)picked.push({r:255,g:90,b:130});
+                  var next=picked.map(function(q){return 'rgb('+q.r+','+q.g+','+q.b+')';});
+                  targetPalette=next;
+                  palette.forEach(function(v,i){box.style.setProperty('--p'+(i+1),v);});
+                }catch(e){targetPalette=fallback.slice();}
+              };
+              im.onerror=function(){targetPalette=fallback.slice();};
+              im.src=src;
+            }
+            function makeBars(){
+              if(!bars||bars.children.length)return;
+              var n=64;
+              for(var i=0;i<n;i++){
+                var el=document.createElement('i');
+                var angle=(360/n)*i;
+                el.style.transform='rotate('+angle+'deg) translateY(-2px)';
+                bars.appendChild(el);
+              }
+            }
             function size(){
-              var d=Math.min(devicePixelRatio||1,2),
-                  w=Math.max(1,Math.round(cv.clientWidth*d)),
-                  h=Math.max(1,Math.round(cv.clientHeight*d));
+              var d=Math.min(window.devicePixelRatio||1,1.5);
+              var w=Math.round(cv.clientWidth*d),h=Math.round(cv.clientHeight*d);
               if(cv.width!==w||cv.height!==h){cv.width=w;cv.height=h;}
             }
-
-            function hashStr(s){
-              var h=2166136261;
-              for(var i=0;i<s.length;i++){h^=s.charCodeAt(i);h=Math.imul(h,16777619);}
-              return h>>>0;
-            }
-
-            function extractPalette(srcUrl, fallbackSeed){
-              var img=new Image();
-              img.onload=function(){
-                try{
-                  var tc=document.createElement('canvas');
-                  tc.width=24;tc.height=24;
-                  var tctx=tc.getContext('2d');
-                  tctx.drawImage(img,0,0,24,24);
-                  var data=tctx.getImageData(0,0,24,24).data;
-                  var hues=[];
-                  for(var i=0;i<data.length;i+=16){
-                    var r=data[i]/255,g=data[i+1]/255,b=data[i+2]/255;
-                    var max=Math.max(r,g,b),min=Math.min(r,g,b),d=max-min;
-                    if(max>0.22 && d>0.18){
-                      var h=0;
-                      if(max===r)h=((g-b)/d+(g<b?6:0));
-                      else if(max===g)h=((b-r)/d+2);
-                      else h=((r-g)/d+4);
-                      hues.push(Math.round(h*60)%360);
-                    }
-                  }
-                  if(hues.length>=2){
-                    var h1=hues[0];
-                    var h2=hues[Math.floor(hues.length/2)];
-                    var h3=hues[hues.length-1];
-                    palette=[h1,h2,h3];
-                    return;
-                  }
-                }catch(e){}
-                var base=fallbackSeed%360;
-                palette=[base,(base+68)%360,(base+155)%360];
-              };
-              img.src=srcUrl;
-            }
-
-            window.__onAndroidMusic=function(raw){
-              try{
-                var st=typeof raw==='string'?JSON.parse(raw):(raw||{});
-                playing=!!st.playing;
-                var nextTitle=st.title||'';
-                var nextArtist=st.artist||'';
-                if(nextTitle){
-                  $('trackName').textContent=nextTitle;
-                  $('trackArtist').textContent=nextArtist||'Яндекс Музыка';
-                }
-                var key=(nextArtist+'|'+nextTitle);
-                if(key && key!==(artist+'|'+title)){
-                  var hv=hashStr(key);
-                  bpm=108+(hv%34);
-                  var base=hv%360;
-                  palette=[base,(base+62)%360,(base+148)%360];
-                }
-                title=nextTitle;
-                artist=nextArtist;
-                if(st.cover && st.cover!==cover){
-                  cover=st.cover;
-                  $('pCover').src=cover;
-                  extractPalette(cover, hashStr(key||cover));
-                }
-                var playBtn=$('pPlay');
-                if(playBtn){
-                  playBtn.textContent=playing?'❚❚':'▶';
-                  playBtn.classList.toggle('on',playing);
-                }
-                if(playing)go();
-              }catch(e){}
-            };
-
-            function draw(){
+            function draw(now){
               raf=0;
               if(document.hidden)return;
               size();
-              var now=performance.now();
-              var dt=Math.min(0.06,(now-lastNow)/1000);
-              lastNow=now;
-
               var W=cv.width,H=cv.height;
-              c.clearRect(0,0,W,H);
-
+              if(!W||!H){go();return;}
+              var dt=last?Math.min(.05,(now-last)/1000):.016;last=now;
+              elapsed+=dt;
+              // ВАЖНО: WebView не получает сырой PCM/FFT Яндекс Музыки.
+              // Здесь синтетическая ритм-модель: фаза такта, сильная первая доля,
+              // более мягкие остальные доли, огибающая и экспоненциальное затухание на паузе.
               if(playing){
-                beatPhase+=(dt*(bpm/60));
-                var frac=beatPhase%1;
-                var step=Math.floor(beatPhase*4)%4;
-                var kickHit=Math.pow(1-frac,3.2)*(step===0||step===2?1:0.55);
-                var snareHit=(step===1||step===3)?Math.pow(1-Math.abs(frac-0.25)*2,2.5):0;
-                var hatPulse=0.5+0.5*Math.sin(beatPhase*Math.PI*8);
-                kickEnv=Math.max(kickEnv*0.86, kickHit);
-                snareEnv=Math.max(snareEnv*0.84, Math.max(0,snareHit));
-                hatEnv=0.35+0.65*hatPulse;
-                hueShift=(hueShift+dt*(16+kickEnv*38))%360;
-              }else{
-                kickEnv*=0.88;
-                snareEnv*=0.88;
-                hatEnv*=0.88;
-                hueShift=(hueShift+dt*3)%360;
-              }
-
-              var h0=(palette[0]+hueShift)%360;
-              var h1=(palette[1]+hueShift*1.15)%360;
-              var h2=(palette[2]+hueShift*0.85)%360;
-
-              if(box.classList.contains('full')){
-                var cx=W/2, cy=H*0.36;
-                var baseR=Math.min(W,H)*0.21;
-
-                // 7 переливающихся кругов/блобов в такт
-                var rings=7;
-                for(var k=0;k<rings;k++){
-                  var orbitA=beatPhase*0.45 + k*(Math.PI*2/rings);
-                  var dist=(18+k*14)*(0.45+kickEnv*0.75);
-                  var rx=cx+Math.cos(orbitA)*dist;
-                  var ry=cy+Math.sin(orbitA)*dist*0.78;
-                  var rad=baseR*(0.92+k*0.14) + kickEnv*28*(1-k*0.09) + snareEnv*12;
-                  var hk=(k%3===0?h0:(k%3===1?h1:h2));
-                  var grad=c.createRadialGradient(rx,ry,rad*0.12,rx,ry,rad);
-                  grad.addColorStop(0,'hsla('+hk+',95%,62%,'+(playing?0.34:0.12)+')');
-                  grad.addColorStop(0.65,'hsla('+((hk+35)%360)+',92%,54%,'+(playing?0.16:0.05)+')');
-                  grad.addColorStop(1,'hsla('+((hk+70)%360)+',90%,48%,0)');
-                  c.fillStyle=grad;
-                  c.beginPath();
-                  c.arc(rx,ry,rad,0,Math.PI*2);
-                  c.fill();
+                phase+=dt/beatDuration;
+                var currentBeat=Math.floor(phase);
+                if(currentBeat!==beat){
+                  beat=currentBeat;
+                  var beatInBar=beat%4;
+                  kick=Math.max(kick,beatInBar===0?.95:(beatInBar===2?.62:.28));
                 }
-
-                // Радиальные полоски-спектр вокруг обложки (72 штриха)
-                var bars=72;
-                var ringR=baseR*(1.14+kickEnv*0.14);
-                for(var i=0;i<bars;i++){
-                  var ang=(i/bars)*Math.PI*2 + beatPhase*0.12;
-                  var harm=0.55+0.45*Math.sin(i*3+beatPhase*Math.PI*2);
-                  var sub=0.5+0.5*Math.cos(i*7-beatPhase*Math.PI*4);
-                  var len=playing?(8 + kickEnv*46*harm + snareEnv*26*sub + hatEnv*10):5;
-                  var x1=cx+Math.cos(ang)*ringR;
-                  var y1=cy+Math.sin(ang)*ringR;
-                  var x2=cx+Math.cos(ang)*(ringR+len);
-                  var y2=cy+Math.sin(ang)*(ringR+len);
-                  var hb=(h0+(i/bars)*180)%360;
-                  c.strokeStyle='hsla('+hb+',96%,64%,'+(playing?0.9:0.28)+')';
-                  c.lineWidth=Math.max(2,W/180);
-                  c.lineCap='round';
+                var sub=Math.pow(Math.max(0,Math.sin(phase*Math.PI*2)),8);
+                var target=.17+sub*.18+kick*.42;
+                envelope+=(target-envelope)*(1-Math.exp(-dt*8));
+                kick*=Math.exp(-dt*5.2);
+              }else{
+                envelope*=Math.exp(-dt*2.7);
+                kick*=Math.exp(-dt*3.4);
+              }
+              c.clearRect(0,0,W,H);
+              var full=box.classList.contains('full');
+              // Плавно смешиваем старую и новую палитру, чтобы смена обложки не давала цветовой вспышки.
+              for(var pi=0;pi<4;pi++){
+                var from=palette[pi].match(/\d+/g)||[255,90,130],to=targetPalette[pi].match(/\d+/g)||from;
+                var rr=Math.round(Number(from[0])+(Number(to[0])-Number(from[0]))*.035);
+                var gg=Math.round(Number(from[1])+(Number(to[1])-Number(from[1]))*.035);
+                var bb=Math.round(Number(from[2])+(Number(to[2])-Number(from[2]))*.035);
+                palette[pi]='rgb('+rr+','+gg+','+bb+')';
+                box.style.setProperty('--p'+(pi+1),palette[pi]);
+              }
+              var cx=W/2,cy=H/2;
+              var grad=c.createLinearGradient(0,0,W,H);
+              grad.addColorStop(0,palette[0]);grad.addColorStop(.38,palette[1]);
+              grad.addColorStop(.72,palette[2]);grad.addColorStop(1,palette[3]);
+              c.globalCompositeOperation='lighter';
+              if(full){
+                var base=Math.min(W,H)*.39;
+                for(var ring=0;ring<5;ring++){
                   c.beginPath();
-                  c.moveTo(x1,y1);
-                  c.lineTo(x2,y2);
+                  c.strokeStyle=grad;c.globalAlpha=(.10+envelope*.19)-ring*.012;
+                  c.lineWidth=1.2+ring*.45;
+                  c.arc(cx,cy,base+ring*7+Math.sin(elapsed*.7+ring)*3+envelope*13,0,Math.PI*2);
                   c.stroke();
                 }
-
-                // Внешнее пульсирующее кольцо
-                c.strokeStyle='hsla('+h1+',96%,68%,'+(playing?0.55:0.15)+')';
-                c.lineWidth=2.5;
-                c.beginPath();
-                c.arc(cx,cy,ringR+kickEnv*24,0,Math.PI*2);
-                c.stroke();
+                for(var j=0;j<128;j++){
+                  var a=j/128*Math.PI*2;
+                  var strong=(j%32===0)?1.7:(j%8===0?1.25:1);
+                  var wave=.12+.22*Math.abs(Math.sin(phase*Math.PI*2-j*.035))+kick*.35;
+                  var inner=base+18,outer=inner+(5+wave*34)*strong;
+                  c.beginPath();c.globalAlpha=.22+wave*.48;c.lineWidth=j%8===0?2.2:1.15;
+                  c.strokeStyle=palette[j%palette.length];
+                  c.moveTo(cx+Math.cos(a)*inner,cy+Math.sin(a)*inner);
+                  c.lineTo(cx+Math.cos(a)*outer,cy+Math.sin(a)*outer);c.stroke();
+                }
               }else{
-                // Мини-плеер: многослойные волны с цветами трека
-                var layers=5;
-                for(var l=0;l<layers;l++){
-                  var hl=(l%3===0?h0:(l%3===1?h1:h2));
-                  var g=c.createLinearGradient(0,0,W,0);
-                  g.addColorStop(0,'hsla('+hl+',95%,60%,0.85)');
-                  g.addColorStop(0.5,'hsla('+((hl+55)%360)+',95%,64%,0.95)');
-                  g.addColorStop(1,'hsla('+((hl+110)%360)+',95%,58%,0.85)');
-                  c.strokeStyle=g;
-                  c.lineWidth=Math.max(1.6,3.4-l*0.45);
-                  c.globalAlpha=playing?(0.85-l*0.12):0.25;
-                  var amp=H*(playing?(0.14+kickEnv*0.24+snareEnv*0.10):0.05);
-                  c.beginPath();
-                  for(var x=0;x<=W;x+=8){
-                    var p=x/W;
-                    var env=Math.sin(Math.PI*p);
-                    var y=H*0.5 + Math.sin(p*(6+l*2) + beatPhase*Math.PI*(1.5+l*0.35))*amp*env;
+                for(var layer=0;layer<5;layer++){
+                  c.beginPath();c.globalAlpha=(.16-layer*.018)+envelope*.12;
+                  c.lineWidth=2.2-layer*.25;c.strokeStyle=palette[layer%palette.length];
+                  for(var x=0;x<=W;x+=5){
+                    var p=x/W,edge=Math.sin(Math.PI*p);
+                    var y=H*(.5)+Math.sin(p*(5+layer*1.1)+elapsed*(.65+layer*.09)+layer)*H*(.09+envelope*.12)*edge
+                      +Math.sin(p*13-elapsed*.8+layer*1.7)*H*(.012+kick*.025)*edge;
                     if(x===0)c.moveTo(x,y);else c.lineTo(x,y);
                   }
                   c.stroke();
                 }
-                c.globalAlpha=1;
               }
-
-              // Пульсация кругов на главном экране в такт
-              var bubbles=document.querySelectorAll('#homeTab.active .hero i');
-              for(var bi=0;bi<bubbles.length;bi++){
-                var b=bubbles[bi];
-                if(playing){
-                  b.style.scale=String(1 + kickEnv*0.28 + snareEnv*0.08);
-                  b.style.filter='blur(14px) hue-rotate('+Math.round(hueShift+bi*48)+'deg)';
-                }else{
-                  b.style.scale='';
-                  b.style.filter='';
+              c.globalAlpha=1;c.globalCompositeOperation='source-over';
+              if(bars&&full){
+                var nodes=bars.children;
+                for(var k=0;k<nodes.length;k++){
+                  var beatPulse=Math.abs(Math.sin(phase*Math.PI*2-k*.07));
+                  var h=7+beatPulse*(playing?22:4)+kick*(k%16===0?22:8);
+                  nodes[k].style.height=h+'%';
+                  nodes[k].style.opacity=String(.34+Math.min(.55,envelope));
                 }
               }
-
-              if(playing || box.classList.contains('full')){
-                go();
-              }
+              if(playing||envelope>.008||kick>.008)go();
             }
-
             function go(){if(!raf)raf=requestAnimationFrame(draw);}
-            function toggleFull(){box.classList.toggle('full');go();}
-
-            var pCover=$('pCover'),pMeta=$('pMeta'),pClose=$('pClose'),pPlay=$('pPlay'),pNext=$('pNext'),pPrev=$('pPrev'),pPick=$('pPick');
-            if(pCover)pCover.onclick=toggleFull;
-            if(pMeta)pMeta.onclick=toggleFull;
-            if(pClose)pClose.onclick=function(){box.classList.remove('full');go();};
-            if(pPlay)pPlay.onclick=function(){if(window.AndroidMusic)window.AndroidMusic.playPause();};
-            if(pNext)pNext.onclick=function(){if(window.AndroidMusic)window.AndroidMusic.next();};
-            if(pPrev)pPrev.onclick=function(){if(window.AndroidMusic)window.AndroidMusic.prev();};
-            if(pPick)pPick.onclick=function(){
-              var saved=localStorage.getItem('ym_playlist_url')||'https://music.yandex.ru';
-              var safeVal=saved.replace(/"/g,'&quot;');
-              openModal('<h3>Плейлист Яндекс Музыки</h3><label class="lbl">Ссылка («Поделиться»)</label><input type="url" id="ymUrl" value="'+safeVal+'"/><div class="btn-row" style="margin-top:14px"><button class="btn" onclick="var u=document.getElementById(\'ymUrl\').value.trim();if(u){localStorage.setItem(\'ym_playlist_url\',u);if(window.AndroidMusic)window.AndroidMusic.openUrl(u);}closeModal()">Сохранить и открыть</button><button class="btn ghost" onclick="if(window.AndroidMusic)window.AndroidMusic.openNotificationSettings()">Доступ к уведомл.</button></div>');
+            function updateUi(){
+              var name=trackTitle||'Яндекс Музыка';
+              var artist=trackArtist||(trackTitle?'':'Ожидание воспроизведения');
+              $('trackName').textContent=name;$('trackNameFull').textContent=name;
+              $('trackArtist').textContent=artist;$('trackArtistFull').textContent=artist;
+              ['pPlay','pPlayFull'].forEach(function(id){
+                $(id).textContent=playing?'❚❚':'▶';
+                $(id).classList.toggle('on',playing);
+              });
+              $('player').classList.toggle('is-playing',playing);
+              go();
+            }
+            window.onNativeTrack=function(title,artist,art,isPlaying){
+              trackTitle=(title||'').trim();trackArtist=(artist||'').trim();
+              playing=!!isPlaying;
+              if(typeof art==='string'&&art!==coverUrl){coverUrl=art;setCover(art);}
+              updateUi();
             };
+            function full(){box.classList.add('full');makeBars();go();}
+            function closeFull(){box.classList.remove('full');go();}
+            function toggleFull(){if(box.classList.contains('full'))closeFull();else full();}
+            function bind(id,fn){var el=$(id);if(el)el.addEventListener('click',function(e){e.preventDefault();e.stopPropagation();try{fn();}catch(err){}});}
+            bind('pPrev',function(){safeCall('prev');});
+            bind('pPrevFull',function(){safeCall('prev');});
+            bind('pPlay',function(){safeCall('playPause');});
+            bind('pPlayFull',function(){safeCall('playPause');});
+            bind('pNext',function(){safeCall('next');});
+            bind('pNextFull',function(){safeCall('next');});
+            bind('pPlaylist',openPlaylistModal);
+            bind('pPlaylistFull',openPlaylistModal);
+            bind('pFull',full);
+            bind('pCloseFull',closeFull);
+            $('trackName').addEventListener('click',toggleFull);
+            $('trackCover').addEventListener('click',toggleFull);
+            $('trackCoverLarge').addEventListener('click',toggleFull);
+            document.addEventListener('visibilitychange',function(){if(!document.hidden)go();});
+            document.getElementById('bottomNav').addEventListener('click',go);
+            if(!getPlaylist()&&native&&native.getPlaylistUrl){
+              try{var saved=native.getPlaylistUrl();if(saved)localStorage.setItem(LS_PL,saved);}catch(e){}
+            }
+            makeBars();
+            updateUi();
+            if(!(native&&native.openPlaylistNow)&&getAuto()&&getPlaylist()&&!sessionStorage.getItem('vanyafit_ym_autolaunched')){
+              sessionStorage.setItem('vanyafit_ym_autolaunched','1');
+              setTimeout(openPlaylist,650);
+            }
+          })();
+          """
+          html = html[:wave_start] + new_wave + "\n" + html[wave_end:]
 
-            document.addEventListener('visibilitychange',go);
-            var nav=document.getElementById('bottomNav');
-            if(nav)nav.addEventListener('click',go);
-            go();
-          })();"""
+          # Удаляем только старый музыкальный input, если он остался вне блока плеера.
+          html = re.sub(r'<input[^>]*id=["\\\']pFiles["\\\'][^>]*>', '', html, flags=re.I)
+          # Маркеры и критические элементы проверяются до записи assets.
+          required = [
+              'id="player"', 'id="pPrev"', 'id="pPlay"', 'id="pNext"',
+              'id="pPlaylist"', 'id="pFull"', 'id="pCloseFull"',
+              'window.onNativeTrack', 'openPlaylistModal', 'S.knee=null;',
+              'id="bottomNav"', 'id="modalBg"'
+          ]
+          missing = [m for m in required if m not in html]
+          if missing:
+              raise SystemExit("ERROR: required player/app markers missing: " + ", ".join(missing))
+          forbidden = ['id="pMic"', 'id="pFiles"', 'getUserMedia(', 'RECORD_AUDIO']
+          found = [m for m in forbidden if m in html]
+          if found:
+              raise SystemExit("ERROR: removed audio-input feature still present: " + ", ".join(found))
 
-          w_start = src.find("(function wave(){")
-          w_end_marker = "})();"
-          w_end = src.find(w_end_marker, w_start) if w_start != -1 else -1
-          if w_start == -1 or w_end == -1:
-              raise RuntimeError("Missing wave() block in VanyaFit2.0_2.html")
-          src = src[:w_start] + new_wave_js + src[w_end + len(w_end_marker):]
-
-          dst_path.write_text(src, encoding="utf-8")
+          Path("app/src/main/assets/index.html").write_text(html, encoding="utf-8")
+          print("Player patch applied; original app sections and modal system retained.")
           PY
 
-      - name: Build Debug APK
-        run: gradle assembleDebug --no-daemon
+      - name: Verify permissions and source markers
+        run: |
+          set -euo pipefail
+          ! grep -R "RECORD_AUDIO" app/src/main/AndroidManifest.xml
+          grep -q 'BIND_NOTIFICATION_LISTENER_SERVICE' app/src/main/AndroidManifest.xml
+          grep -q 'MediaSessionManager' app/src/main/java/com/vanya/vanyafit/MainActivity.java
+          grep -q 'playPause' app/src/main/java/com/vanya/vanyafit/MainActivity.java
+          grep -q 'openNotificationSettings' app/src/main/java/com/vanya/vanyafit/MainActivity.java
+          grep -q 'S.knee=null;' app/src/main/assets/index.html
+          grep -q 'window.onNativeTrack' app/src/main/assets/index.html
+          ! grep -q 'getUserMedia(' app/src/main/assets/index.html
+          ! grep -q 'id="pFiles"' app/src/main/assets/index.html
 
-      - name: Upload APK
-        uses: actions/upload-artifact@v4
+      - name: Build
+        run: gradle --no-daemon assembleDebug
+
+      - uses: actions/upload-artifact@v4
         with:
           name: VanyaFit
           path: app/build/outputs/apk/debug/app-debug.apk
