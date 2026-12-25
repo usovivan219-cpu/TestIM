@@ -1,0 +1,261 @@
+name: APK
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Create project
+        run: |
+          J=app/src/main/java/com/vanya/wavetest
+          mkdir -p $J
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = 'WaveTest'
+          include ':app'
+          EOF
+
+          cat > build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.7.3' apply false }
+          EOF
+
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' }
+          android {
+              namespace 'com.vanya.wavetest'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.vanya.wavetest'
+                  minSdk 26
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+              <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS"/>
+              <application android:label="Wave Test" android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".NotifyService" android:exported="true"
+                      android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.service.notification.NotificationListenerService"/>
+                      </intent-filter>
+                  </service>
+              </application>
+          </manifest>
+          EOF
+
+          cat > $J/NotifyService.java <<'EOF'
+          package com.vanya.wavetest;
+          import android.service.notification.NotificationListenerService;
+          public class NotifyService extends NotificationListenerService {}
+          EOF
+
+          cat > $J/MainActivity.java <<'EOF'
+          package com.vanya.wavetest;
+
+          import android.Manifest;
+          import android.app.Activity;
+          import android.content.ComponentName;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.content.pm.PackageManager;
+          import android.graphics.Canvas;
+          import android.graphics.Color;
+          import android.graphics.Paint;
+          import android.media.MediaMetadata;
+          import android.media.audiofx.Visualizer;
+          import android.media.session.MediaController;
+          import android.media.session.MediaSessionManager;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.provider.Settings;
+          import android.view.View;
+          import android.widget.Button;
+          import android.widget.EditText;
+          import android.widget.LinearLayout;
+          import android.widget.TextView;
+          import android.widget.Toast;
+
+          public class MainActivity extends Activity {
+              private Visualizer vis;
+              private Bars bars;
+              private TextView status, track;
+              private EditText link;
+              private final Handler handler = new Handler(Looper.getMainLooper());
+              private final Runnable poll = new Runnable() {
+                  public void run() { showTrack(); handler.postDelayed(this, 1000); }
+              };
+
+              @Override protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setPadding(40, 60, 40, 40);
+                  root.setBackgroundColor(Color.BLACK);
+                  status = text("Нужно разрешение на звук");
+                  track = text("Трек: неизвестен");
+                  bars = new Bars(this);
+                  link = new EditText(this);
+                  link.setHint("Ссылка на плейлист");
+                  link.setTextColor(Color.WHITE);
+                  link.setHintTextColor(Color.GRAY);
+                  link.setSingleLine(true);
+                  final SharedPreferences prefs = getPreferences(MODE_PRIVATE);
+                  link.setText(prefs.getString("link", ""));
+                  root.addView(status);
+                  root.addView(track);
+                  root.addView(bars, new LinearLayout.LayoutParams(-1, 0, 1));
+                  root.addView(link);
+                  root.addView(button("Открыть плейлист", v -> {
+                      String url = link.getText().toString().trim();
+                      int at = url.indexOf("https://");
+                      if (at < 0) { toast("Вставь ссылку на плейлист"); return; }
+                      url = url.substring(at).split("\\s")[0];
+                      prefs.edit().putString("link", url).apply();
+                      Intent open = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+                      try {
+                          startActivity(new Intent(open).setPackage("ru.yandex.music"));
+                      } catch (Exception e) {
+                          try { startActivity(open); } catch (Exception e2) { toast("Не удалось открыть"); }
+                      }
+                  }));
+                  root.addView(button("Разрешить звук", v ->
+                      requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, 1)));
+                  root.addView(button("Доступ к названию трека", v ->
+                      startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))));
+                  setContentView(root);
+              }
+
+              @Override protected void onResume() {
+                  super.onResume();
+                  startVisualizer();
+                  handler.post(poll);
+              }
+
+              @Override protected void onPause() {
+                  super.onPause();
+                  handler.removeCallbacks(poll);
+                  stopVisualizer();
+              }
+
+              @Override public void onRequestPermissionsResult(int code, String[] p, int[] result) {
+                  startVisualizer();
+              }
+
+              private void startVisualizer() {
+                  if (vis != null) return;
+                  if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) return;
+                  try {
+                      vis = new Visualizer(0);
+                      vis.setEnabled(false);
+                      vis.setCaptureSize(Visualizer.getCaptureSizeRange()[1]);
+                      vis.setDataCaptureListener(new Visualizer.OnDataCaptureListener() {
+                          public void onWaveFormDataCapture(Visualizer v, byte[] data, int rate) {}
+                          public void onFftDataCapture(Visualizer v, byte[] fft, int rate) {
+                              boolean sound = bars.update(fft);
+                              status.setText(sound ? "Сигнал ЕСТЬ" : "Тишина (включи музыку)");
+                          }
+                      }, Visualizer.getMaxCaptureRate() / 2, false, true);
+                      vis.setEnabled(true);
+                      status.setText("Жду музыку");
+                  } catch (Exception e) {
+                      status.setText("Ошибка анализатора: " + e.getMessage());
+                      stopVisualizer();
+                  }
+              }
+
+              private void stopVisualizer() {
+                  if (vis == null) return;
+                  try { vis.setEnabled(false); } catch (Exception ignored) {}
+                  vis.release();
+                  vis = null;
+              }
+
+              private void showTrack() {
+                  try {
+                      MediaSessionManager m = (MediaSessionManager) getSystemService(Context.MEDIA_SESSION_SERVICE);
+                      for (MediaController c : m.getActiveSessions(new ComponentName(this, NotifyService.class))) {
+                          MediaMetadata d = c.getMetadata();
+                          if (d == null || !"ru.yandex.music".equals(c.getPackageName())) continue;
+                          track.setText("Трек: " + d.getString(MediaMetadata.METADATA_KEY_ARTIST)
+                              + " — " + d.getString(MediaMetadata.METADATA_KEY_TITLE));
+                          return;
+                      }
+                      track.setText("Трек: Яндекс Музыка не играет");
+                  } catch (SecurityException e) {
+                      track.setText("Трек: нет доступа к уведомлениям");
+                  }
+              }
+
+              private TextView text(String s) {
+                  TextView t = new TextView(this);
+                  t.setText(s);
+                  t.setTextColor(Color.WHITE);
+                  t.setTextSize(18);
+                  return t;
+              }
+
+              private Button button(String s, View.OnClickListener click) {
+                  Button b = new Button(this);
+                  b.setText(s);
+                  b.setOnClickListener(click);
+                  return b;
+              }
+
+              private void toast(String s) { Toast.makeText(this, s, Toast.LENGTH_LONG).show(); }
+
+              static class Bars extends View {
+                  private final float[] level = new float[32];
+                  private final Paint paint = new Paint();
+                  Bars(Context c) { super(c); paint.setColor(Color.rgb(254, 212, 43)); }
+                  boolean update(byte[] fft) {
+                      float max = 0;
+                      for (int i = 0; i < level.length && 2 * i + 3 < fft.length; i++) {
+                          float v = (float) Math.min(1, Math.hypot(fft[2 * i + 2], fft[2 * i + 3]) / 90);
+                          level[i] = Math.max(v, level[i] * 0.8f);
+                          max = Math.max(max, v);
+                      }
+                      invalidate();
+                      return max > 0.04f;
+                  }
+                  @Override protected void onDraw(Canvas c) {
+                      float w = getWidth() / (float) level.length, h = getHeight();
+                      for (int i = 0; i < level.length; i++) {
+                          float bar = 8 + level[i] * (h - 8);
+                          c.drawRect(i * w + 3, (h - bar) / 2, (i + 1) * w - 3, (h + bar) / 2, paint);
+                      }
+                  }
+              }
+          }
+          EOF
+      - name: Build
+        run: gradle --no-daemon assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WaveTest
+          path: app/build/outputs/apk/debug/app-debug.apk
