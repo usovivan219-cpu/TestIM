@@ -469,11 +469,11 @@ jobs:
           # Затем считаем вложенные div до парного закрывающего тега. Никакой
           # зависимости от соседнего #toast / #modalBg больше нет.
           player_open = re.search(
-              r"<\\s*div\\b(?=[^>]*\\bid\\s*=\\s*(['\\\"])player\\1)[^>]*>",
+              r"""<\s*div\b(?=[^>]*\bid\s*=\s*(["\'])player\1)[^>]*>""",
               html, flags=re.I
           )
           if not player_open:
-              ids = re.findall(r"<\\s*div\\b[^>]*\\bid\\s*=\\s*(['\\\"])(.*?)\\1", html, flags=re.I)
+              ids = re.findall(r"""<\s*div\b[^>]*\bid\s*=\s*(["\'])(.*?)\1""", html, flags=re.I)
               raise SystemExit(
                   "ERROR: div#player not found. Available div IDs: " +
                   ", ".join(value for _, value in ids[:40])
@@ -481,7 +481,7 @@ jobs:
 
           depth = 0
           player_end = None
-          div_tag_re = re.compile(r"<\\s*(/?)\\s*div\\b[^>]*>", flags=re.I)
+          div_tag_re = re.compile(r"<\s*(/?)\s*div\b[^>]*>", flags=re.I)
           for tag in div_tag_re.finditer(html, player_open.start()):
               if tag.group(1):
                   depth -= 1
