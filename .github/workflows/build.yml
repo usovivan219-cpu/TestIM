@@ -67,13 +67,20 @@ jobs:
               <uses-permission android:name="android.permission.VIBRATE"/>
               <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS"/>
               <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+              <queries>
+                  <package android:name="com.zhiliaoapp.musically"/>
+                  <package android:name="com.ss.android.ugc.trill"/>
+              </queries>
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
               <application
+                  android:icon="@drawable/ic_app"
                   android:label="VanyaFit"
                   android:usesCleartextTraffic="true"
-                  android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+                  android:theme="@style/AppTheme">
                   <activity
                       android:name=".MainActivity"
                       android:exported="true"
+                      android:launchMode="singleTask"
                       android:configChanges="orientation|screenSize|keyboardHidden">
                       <intent-filter>
                           <action android:name="android.intent.action.MAIN"/>
@@ -88,6 +95,11 @@ jobs:
                           <action android:name="android.service.notification.NotificationListenerService"/>
                       </intent-filter>
                   </service>
+                  <receiver android:name=".SetReceiver" android:exported="false"/>
+                  <receiver android:name=".GymWidget" android:exported="true">
+                      <intent-filter><action android:name="android.appwidget.action.APPWIDGET_UPDATE"/></intent-filter>
+                      <meta-data android:name="android.appwidget.provider" android:resource="@xml/widget_info"/>
+                  </receiver>
               </application>
           </manifest>
           EOF
@@ -116,6 +128,10 @@ jobs:
           import android.media.audiofx.Visualizer;
           import android.content.pm.PackageManager;
           import java.io.OutputStream;
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.PendingIntent;
           import android.net.Uri;
           import android.os.Bundle;
           import android.os.Handler;
@@ -166,6 +182,10 @@ jobs:
                           lastTrackPayload = "";
                           pushTrackState();
                           startAudio();
+                          if (getIntent().getBooleanExtra("start", false)) {
+                              getIntent().removeExtra("start");
+                              js("window.vfDiveOpen&&vfDiveOpen()");
+                          }
                           maybeAutoLaunch();
                       }
                   });
@@ -192,7 +212,9 @@ jobs:
                       }
                   });
                   webView.loadUrl("file:///android_asset/index.html");
-                  requestPermissions(new String[]{android.Manifest.permission.RECORD_AUDIO}, 7);
+                  instance = this;
+                  requestPermissions(new String[]{android.Manifest.permission.RECORD_AUDIO,
+                          "android.permission.POST_NOTIFICATIONS"}, 7);
               }
 
               @Override protected void onResume() {
@@ -271,6 +293,18 @@ jobs:
                   if (webView == null) { finish(); return; }
                   webView.evaluateJavascript("window.vfBack?vfBack():false",
                           v -> { if (!"true".equals(v)) finish(); });
+              }
+
+              static MainActivity instance;
+
+              void fromNotification() {
+                  runOnUiThread(() -> js("window.vfNotifDone&&vfNotifDone()"));
+              }
+
+              @Override protected void onNewIntent(Intent i) {
+                  super.onNewIntent(i);
+                  setIntent(i);
+                  if (i.getBooleanExtra("start", false)) js("window.vfDiveOpen&&vfDiveOpen()");
               }
 
               private String quote(String value) {
@@ -490,6 +524,51 @@ jobs:
                           else getWindow().clearFlags(flag);
                       });
                   }
+                  @JavascriptInterface public void openTikTok() {
+                      handler.post(() -> {
+                          for (String pkg : new String[]{"com.zhiliaoapp.musically", "com.ss.android.ugc.trill"}) {
+                              Intent app = getPackageManager().getLaunchIntentForPackage(pkg);
+                              if (app != null) { startActivity(app); return; }
+                          }
+                          for (String link : new String[]{"snssdk1233://", "snssdk1180://", "https://www.tiktok.com"}) {
+                              try {
+                                  startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(link)));
+                                  return;
+                              } catch (Exception ignored) {}
+                          }
+                      });
+                  }
+                  @JavascriptInterface public void saveWeek(String week) {
+                      handler.post(() -> {
+                          getSharedPreferences("widget", 0).edit().putString("week", week).apply();
+                          GymWidget.refresh(MainActivity.this);
+                      });
+                  }
+                  @JavascriptInterface public void endWorkout() {
+                      handler.post(() -> ((NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE)).cancel(5));
+                  }
+                  @JavascriptInterface public void workout(String title, String text, String button, double restUntil) {
+                      handler.post(() -> {
+                          NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                          nm.createNotificationChannel(new NotificationChannel("workout", "Тренировка",
+                                  NotificationManager.IMPORTANCE_LOW));
+                          PendingIntent open = PendingIntent.getActivity(MainActivity.this, 2,
+                                  new Intent(MainActivity.this, MainActivity.class), PendingIntent.FLAG_IMMUTABLE);
+                          PendingIntent done = PendingIntent.getBroadcast(MainActivity.this, 3,
+                                  new Intent(MainActivity.this, SetReceiver.class),
+                                  PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+                          Notification.Builder b = new Notification.Builder(MainActivity.this, "workout")
+                                  .setSmallIcon(R.drawable.ic_stat).setContentTitle(title).setContentText(text)
+                                  .setOngoing(true).setOnlyAlertOnce(true).setContentIntent(open)
+                                  .addAction(new Notification.Action.Builder(null, button, done).build());
+                          if (restUntil > System.currentTimeMillis()) {
+                              b.setUsesChronometer(true).setChronometerCountDown(true).setWhen((long) restUntil);
+                          } else {
+                              b.setShowWhen(false);
+                          }
+                          nm.notify(5, b.build());
+                      });
+                  }
                   @JavascriptInterface public void openNotificationSettings() {
                       handler.post(() -> openNotificationSettingsInternal());
                   }
@@ -514,6 +593,8 @@ jobs:
               @Override protected void onDestroy() {
                   handler.removeCallbacks(pollTrack);
                   stopAudio();
+                  instance = null;
+                  ((NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE)).cancel(5);
                   if (webView != null) {
                       webView.removeJavascriptInterface("VanyaFitNative");
                       webView.destroy();
@@ -614,7 +695,7 @@ jobs:
 
           if player_end is None:
               raise SystemExit("ERROR: div#player opening tag found, but matching </div> is missing")
-          html = html[:player_open.start()] + new_player.strip() + "\\n" + html[player_end:]
+          html = html[:player_open.start()] + new_player.strip() + "\n" + html[player_end:]
 
           css_start = html.find("#player{")
           css_end = html.find("body[data-tab] #toast", css_start)
@@ -1039,7 +1120,7 @@ jobs:
           document.addEventListener('click',function(e){
             var t=e.target.closest('#vfHero [data-a],#vfFull [data-a],#vfMini [data-a]');if(!t)return;var a=t.getAttribute('data-a');
             if(a==='toggle')call('playPause');else if(a==='prev')call('prev');else if(a==='next')call('next');
-            else if(a==='list')playlist();else if(a==='edit')playlist(true);
+            else if(a==='lag'){lag=(lag+80)%400;localStorage.setItem('vfLag',lag);lagText();}else if(a==='list')playlist();else if(a==='edit')playlist(true);
             else if(a==='full'){full.classList.add('open');place();}else if(a==='down'){full.classList.remove('open');place();}
           });
           /* colours come from the cover art */
@@ -1071,13 +1152,17 @@ jobs:
           };
           /* sound */
           var raw=[0,0,0],env=[0,0,0],peak=[.25,.2,.12],last=0,slow=0,beat=0,soft=0,onsets=[],tempo=1,phase=0;
-          var spec=new Array(12).fill(0),sGoal=spec.slice(),sVel=spec.slice(),sPos=spec.slice(),sPeak=spec.slice(),sArr=new Float32Array(12),hue=0;
+          var spec=new Array(12).fill(0),sGoal=spec.slice(),sVel=spec.slice(),sPos=spec.slice(),sPeak=spec.slice(),sArr=new Float32Array(12),hue=0,prevS=new Array(12).fill(0);
           window.vfAudio=function(b,m,h,sp){raw=[b,m,h];spec=sp||[b,b,b,b,m,m,m,m,h,h,h,h];last=performance.now();
-            var rise=b-slow;slow+=(b-slow)*.18;
-            if(rise>.055&&b>.12&&(!onsets.length||last-onsets[onsets.length-1]>270)){beat=Math.min(1,.45+rise*2);onsets.push(last);if(onsets.length>9)onsets.shift();
+            var flux=0;for(var q=0;q<12;q++){flux+=Math.max(0,spec[q]-prevS[q])*(q<4?1.6:.7);prevS[q]=spec[q];}var limit=slow*1.5+.11;slow+=(flux-slow)*.1;
+            if(flux>limit&&(!onsets.length||last-onsets[onsets.length-1]>170)){beat=Math.min(1,.55+(flux-limit)*.6);onsets.push(last);if(onsets.length>9)onsets.shift();
               if(onsets.length>4){var d=onsets.slice(1).map(function(v,i){return v-onsets[i];}).sort(function(x,y){return x-y;});var med=d[d.length>>1];tempo+=(Math.max(.6,Math.min(1.7,520/med))-tempo)*.3;}}
           };
           window.vfPerm=function(ok){all('.vf-label',function(n){n.textContent=ok?'Моя волна':'Нажми, чтобы волна слышала музыку';n.onclick=ok?null:function(){call('askAudio');};});};
+          var lag=+localStorage.getItem('vfLag')||0,feed=window.vfAudio;
+          window.vfAudio=function(a,b,c,d){if(lag)setTimeout(feed,lag,a,b,c,d);else feed(a,b,c,d);};
+          function lagText(){all('[data-a=lag]',function(n){n.textContent='Задержка волны: '+lag+' мс';});}
+          full.querySelector('.vf-ui').insertAdjacentHTML('beforeend','<button class="vf-pill" data-a="lag"></button>');lagText();
           /* shader */
           var gl=cv.getContext('webgl',{antialias:false,alpha:false}),U={};
           if(gl){
@@ -1086,17 +1171,17 @@ jobs:
             +'float n(vec2 p){vec2 i=floor(p),f=fract(p);f=f*f*(3.-2.*f);return mix(mix(h(i),h(i+vec2(1,0)),f.x),mix(h(i+vec2(0,1)),h(i+1.),f.x),f.y);}'
             +'float fb(vec2 p){float v=0.,a=.55;for(int i=0;i<4;i++){v+=a*n(p);p=mat2(1.6,1.2,-1.2,1.6)*p;a*=.48;}return v;}'
             +'void main(){vec2 p=(gl_FragCoord.xy-.5*R)/min(R.x,R.y);p/=1.+K*.025;float r=length(p);vec2 d=p/(r+.001);'
-            +'float a=atan(p.y,p.x),sum=0.,ws=0.,avg=0.;for(int i=0;i<12;i++){float g=pow(.5+.5*cos(a-float(i)*2.39996-T*.06),7.);sum+=S[i]*g;ws+=g;avg+=S[i];}float wav=sum/ws;avg/=12.;float bend=(wav-avg)*.3+(wav-.35)*.09;'
+            +'float a=atan(p.y,p.x),sum=0.,ws=0.,avg=0.;for(int i=0;i<12;i++){float g=pow(.5+.5*cos(a-float(i)*2.39996-T*.06),7.);sum+=S[i]*g;ws+=g;avg+=S[i];}float wav=sum/ws;avg/=12.;float bend=(wav-avg)*.4+(wav-.35)*.09;'
             +'vec2 q=vec2(fb(p*1.7+vec2(T*.21,-T*.13)),fb(p*1.7+vec2(-T*.17,T*.19)+4.));'
             +'float s=fb(p*2.1+q*(1.6+M*1.4)+T*.07);vec3 c=vec3(0);'
             +'for(int i=0;i<3;i++){float k=float(i);vec3 col=i==0?C0:(i==1?C1:C2);'
             +'float w=fb(d*1.4+vec2(k*3.1,T*(.22+k*.05)))-.5;'
-            +'float rad=.25+k*.085+bend*(1.-k*.18)+B*.07+K*(.045-k*.01)+w*(.18+M*.2)+(q.x-.5)*.13;'
+            +'float rad=.25+k*.085+bend*(1.-k*.18)+B*.07+K*(.1-k*.022)+w*(.18+M*.2)+(q.x-.5)*.13;'
             +'float e=r-rad;float fill=smoothstep(.2,-.22,e);float rim=exp(-abs(e)*(26.-H*9.));'
             +'c+=col*(fill*(.09+.17*s)+rim*(.3+H*.55+K*.2));}'
             +'float caus=pow(1.-abs(2.*fb(p*3.+q*2.5-T*.12)-1.),7.);c+=mix(C0,vec3(1),.45)*caus*(.08+H*.55)*smoothstep(.85,.1,r);'
             +'float ray=pow(n(d*5.+T*.3),4.);c+=C1*ray*(K*.55+B*.18)*smoothstep(1.,.25,r)*smoothstep(.2,.5,r);'
-            +'c*=(.55+L*.8+K*.12)*smoothstep(1.2,.46,r);c=c/(1.+c*.45);c+=(h(gl_FragCoord.xy)-.5)/140.;gl_FragColor=vec4(c,1);}';
+            +'c*=(.55+L*.8+K*.32)*smoothstep(1.2,.46,r);c=c/(1.+c*.45);c+=(h(gl_FragCoord.xy)-.5)/140.;gl_FragColor=vec4(c,1);}';
             var pr=gl.createProgram();
             [[gl.VERTEX_SHADER,'attribute vec2 a;void main(){gl_Position=vec4(a,0,1);}'],[gl.FRAGMENT_SHADER,fs]].forEach(function(x){var s=gl.createShader(x[0]);gl.shaderSource(s,x[1]);gl.compileShader(s);if(!gl.getShaderParameter(s,gl.COMPILE_STATUS))console.error(gl.getShaderInfoLog(s));gl.attachShader(pr,s);});
             gl.linkProgram(pr);gl.useProgram(pr);gl.bindBuffer(gl.ARRAY_BUFFER,gl.createBuffer());gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,3,-1,-1,3]),gl.STATIC_DRAW);
@@ -1108,9 +1193,9 @@ jobs:
           function draw(now){
             raf=0;if(document.hidden||!gl||(cv.parentNode===hero&&document.body.getAttribute('data-tab')!=='homeTab'))return;
             var dt=Math.min(.05,(now-prevT)/1000||.016);prevT=now;var live=now-last<350;
-            for(var i=0;i<3;i++){var v=live?raw[i]:0;peak[i]=Math.max(v,peak[i]-dt*.012,.1);v/=peak[i];floor[i]+=(v-floor[i])*(1-Math.exp(-dt*1.2));v=live?Math.max(0,Math.min(1.1,v*.6+(v-floor[i])*1.1)):0;env[i]+=(v-env[i])*(1-Math.exp(-dt*(v>env[i]?9:3)));}
-            beat*=Math.exp(-dt*3.2);soft+=(beat-soft)*(1-Math.exp(-dt*9));
-            for(i=0;i<12;i++){var x=live?spec[i]:0;sPeak[i]=Math.max(x,sPeak[i]-dt*.02,.12);sGoal[i]=Math.max(x/sPeak[i],sGoal[i]*Math.exp(-dt*3.5));sVel[i]+=((sGoal[i]-sPos[i])*150-sVel[i]*24.5)*dt;sPos[i]+=sVel[i]*dt;sArr[i]=Math.max(0,sPos[i]);}
+            for(var i=0;i<3;i++){var v=live?raw[i]:0;peak[i]=Math.max(v,peak[i]-dt*.012,.1);v/=peak[i];floor[i]+=(v-floor[i])*(1-Math.exp(-dt*1.2));v=live?Math.max(0,Math.min(1.1,v*.55+(v-floor[i])*1.8)):0;env[i]+=(v-env[i])*(1-Math.exp(-dt*(v>env[i]?32:4.5)));}
+            beat*=Math.exp(-dt*5.5);soft+=(beat-soft)*(1-Math.exp(-dt*(beat>soft?45:12)));
+            for(i=0;i<12;i++){var x=live?spec[i]:0;sPeak[i]=Math.max(x,sPeak[i]-dt*.02,.12);sGoal[i]=Math.max(x/sPeak[i],sGoal[i]*Math.exp(-dt*5));sPos[i]+=(sGoal[i]-sPos[i])*(1-Math.exp(-dt*(sGoal[i]>sPos[i]?28:7)));sArr[i]=Math.max(0,sPos[i]);}
             level+=((env[0]+env[1]+env[2])/3-level)*(1-Math.exp(-dt*2.5));
             calm+=(mood-calm)*(1-Math.exp(-dt*3));phase+=dt*calm*tempo*(level*1.7+soft*.5);hue+=dt*(level*.16+soft*.1);
             var step=Math.floor(hue),f=hue-step;f=f*f*(3-2*f);
@@ -1119,7 +1204,7 @@ jobs:
             if(w&&h){if(cv.width!==w||cv.height!==h){cv.width=w;cv.height=h;gl.viewport(0,0,w,h);}
               gl.uniform2f(U.R,w,h);gl.uniform1f(U.T,phase);gl.uniform1f(U.B,env[0]*calm);gl.uniform1f(U.M,env[1]);gl.uniform1f(U.H,env[2]);gl.uniform1f(U.K,soft);gl.uniform1f(U.L,level);
               for(i=0;i<3;i++)gl.uniform3fv(U['C'+i],col[i]);for(i=0;i<12;i++)sArr[i]*=calm;gl.uniform1fv(U['S[0]'],sArr);gl.drawArrays(gl.TRIANGLES,0,3);
-              all('#vfHero .vf-cover,#vfFull .vf-cover',function(n){n.style.transform='scale('+(1+soft*.035+env[0]*.02)+')';});}
+              all('#vfHero .vf-cover,#vfFull .vf-cover',function(n){n.style.transform='scale('+(1+soft*.065+env[0]*.025)+')';});}
             raf=requestAnimationFrame(draw);
           }
           document.addEventListener('visibilitychange',place);
@@ -1152,7 +1237,8 @@ jobs:
             return out;
           };
           /* links and export inside the APK */
-          window.launchNativeApp=function(t){call('openUrl',t==='ym'?'yandexmusic://':'https://www.tiktok.com');};
+          window.launchNativeApp=function(){call('openTikTok');};
+          all('[onclick*="launchNativeApp(\'ym\')"]',function(n){n.remove();});
           var click=HTMLAnchorElement.prototype.click;
           HTMLAnchorElement.prototype.click=function(){var a=this;if(N.saveFile&&a.download&&a.href.indexOf('blob:')===0){fetch(a.href).then(function(r){return r.text();}).then(function(t){call('saveFile',a.download,t);});return;}click.call(a);};
           /* immersive workout */
@@ -1228,6 +1314,22 @@ jobs:
           window.onNativeTrack=function(t,a,art,p){curTrack={t:t||'',a:a||'',art:art||''};baseTrack(t,a,art,p);logTrack();};
           mini.insertAdjacentHTML('beforeend','<button class="vf-b" data-d="open" aria-label="Погружение" style="background:var(--accent);color:#000;font-size:20px">⛶</button>');
           awake();
+          /* widget + notification */
+          var lastN='';
+          call('saveWeek',['Вс','Пн','Вт','Ср','Чт','Пт','Сб'].map(function(x){var d=S.gym.days.find(function(d){return d.title.indexOf(x)===0;});return d?'Сегодня: '+d.title.replace(/^.*?:\s*/,''):'Сегодня отдых';}).join('\n'));
+          function notif(){
+            var ex=S.gym.workoutStart?day().exercises.find(function(e){return nextSet(e);}):null;
+            if(!ex){if(lastN!=='-'){call('endWorkout');lastN='-';}return;}
+            var n=nextSet(ex),rest=S.gym.restUntil>Date.now(),key=ex.id+n+rest;if(key===lastN)return;lastN=key;
+            call('workout',ex.name.replace(/^\d+\.\s*/,''),(rest?'Отдых • дальше подход ':'Подход ')+n+' из '+ex.sets+' • '+advice(ex).title,rest?'Пропустить отдых':'Подход готов',rest?S.gym.restUntil:0);
+          }
+          window.vfNotifDone=function(){
+            newDay();var ex=day().exercises.find(function(e){return nextSet(e);});
+            if(S.gym.restUntil>Date.now())stopRest();
+            else if(ex){quickToggleSet(ex.id,nextSet(ex),ex.sets,ex.restSec||120,ex.restLabel||'2 мин');if(!(S.gym.restUntil>Date.now()))startRest(ex.restSec||120,ex.restLabel||'2 мин');}
+            notif();if(dive.classList.contains('open'))paint();
+          };
+          setInterval(notif,1000);
           renderHome();place();
           })();
           </script>
@@ -1240,6 +1342,108 @@ jobs:
           assert i > 0
           p.write_text(h[:i] + Path("aura.html").read_text(encoding="utf-8") + h[i:], encoding="utf-8")
           PY
+
+      - name: Icon, widget and notification
+        run: |
+          J=app/src/main/java/com/vanya/vanyafit
+          R=app/src/main/res
+          mkdir -p $R/drawable $R/layout $R/xml $R/values
+          cat > $R/drawable/ic_app.xml <<'EOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+              <path android:fillColor="#000000" android:pathData="M0,0h108v108h-108z"/>
+              <path android:strokeColor="#8B3DFF" android:strokeWidth="5" android:pathData="M54,17C78,15 93,35 90,55C94,77 74,93 54,90C32,94 15,76 18,55C13,33 33,16 54,17z"/>
+              <path android:strokeColor="#FF4D78" android:strokeWidth="3" android:pathData="M54,23C74,26 87,36 84,56C86,72 70,87 52,84C36,85 21,72 24,53C24,34 38,21 54,23z"/>
+              <path android:fillColor="#FED42B" android:pathData="M54,33a21,21 0,1 1,-0.1 0z"/>
+              <path android:strokeColor="#000000" android:strokeWidth="2.5" android:pathData="M33,54h42M54,33v42M39,39q14,15 0,30M69,39q-14,15 0,30"/>
+          </vector>
+          EOF
+          cat > $R/drawable/ic_stat.xml <<'EOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
+              <path android:fillColor="#FFFFFF" android:pathData="M2,9h3v6h-3zM6,6h3v12h-3zM9,11h6v2h-6zM15,6h3v12h-3zM19,9h3v6h-3z"/>
+          </vector>
+          EOF
+          cat > $R/drawable/splash.xml <<'EOF'
+          <layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+              <item><color android:color="#000000"/></item>
+              <item android:width="160dp" android:height="160dp" android:gravity="center" android:drawable="@drawable/ic_app"/>
+          </layer-list>
+          EOF
+          cat > $R/values/styles.xml <<'EOF'
+          <resources>
+              <style name="AppTheme" parent="android:Theme.DeviceDefault.NoActionBar">
+                  <item name="android:windowBackground">@drawable/splash</item>
+              </style>
+          </resources>
+          EOF
+          cat > $R/drawable/widget_bg.xml <<'EOF'
+          <shape xmlns:android="http://schemas.android.com/apk/res/android">
+              <gradient android:angle="315" android:startColor="#2B0F54" android:endColor="#000000"/>
+              <corners android:radius="24dp"/>
+          </shape>
+          EOF
+          cat > $R/layout/widget.xml <<'EOF'
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android" android:id="@+id/root"
+              android:layout_width="match_parent" android:layout_height="match_parent" android:orientation="vertical"
+              android:gravity="center_vertical" android:padding="16dp" android:background="@drawable/widget_bg">
+              <TextView android:id="@+id/title" android:layout_width="match_parent" android:layout_height="wrap_content"
+                  android:textColor="#FFFFFF" android:textSize="17sp" android:textStyle="bold" android:maxLines="2"/>
+              <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginTop="8dp"
+                  android:textColor="#FED42B" android:textSize="14sp" android:text="Начать тренировку ▶"/>
+          </LinearLayout>
+          EOF
+          cat > $R/xml/widget_info.xml <<'EOF'
+          <appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+              android:minWidth="180dp" android:minHeight="80dp" android:updatePeriodMillis="1800000"
+              android:initialLayout="@layout/widget" android:resizeMode="horizontal|vertical" android:widgetCategory="home_screen"/>
+          EOF
+          cat > $J/SetReceiver.java <<'EOF'
+          package com.vanya.vanyafit;
+
+          import android.content.BroadcastReceiver;
+          import android.content.Context;
+          import android.content.Intent;
+
+          public class SetReceiver extends BroadcastReceiver {
+              @Override public void onReceive(Context c, Intent i) {
+                  if (MainActivity.instance != null) MainActivity.instance.fromNotification();
+              }
+          }
+          EOF
+          cat > $J/GymWidget.java <<'EOF'
+          package com.vanya.vanyafit;
+
+          import android.app.PendingIntent;
+          import android.appwidget.AppWidgetManager;
+          import android.appwidget.AppWidgetProvider;
+          import android.content.ComponentName;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.widget.RemoteViews;
+          import java.util.Calendar;
+
+          public class GymWidget extends AppWidgetProvider {
+              @Override public void onUpdate(Context c, AppWidgetManager m, int[] ids) {
+                  draw(c, m, ids);
+              }
+
+              static void refresh(Context c) {
+                  AppWidgetManager m = AppWidgetManager.getInstance(c);
+                  draw(c, m, m.getAppWidgetIds(new ComponentName(c, GymWidget.class)));
+              }
+
+              static void draw(Context c, AppWidgetManager m, int[] ids) {
+                  String[] days = c.getSharedPreferences("widget", 0).getString("week", "").split("\n");
+                  int i = Calendar.getInstance().get(Calendar.DAY_OF_WEEK) - 1;
+                  String title = i < days.length && days[i].length() > 0 ? days[i] : "Открой VanyaFit";
+                  RemoteViews v = new RemoteViews(c.getPackageName(), R.layout.widget);
+                  v.setTextViewText(R.id.title, title);
+                  Intent open = new Intent(c, MainActivity.class).putExtra("start", true);
+                  v.setOnClickPendingIntent(R.id.root, PendingIntent.getActivity(c, 1, open,
+                          PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE));
+                  for (int id : ids) m.updateAppWidget(id, v);
+              }
+          }
+          EOF
 
       - name: Permanent signing key
         run: |
