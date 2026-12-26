@@ -403,6 +403,10 @@ jobs:
                   url = url.substring(idx).split("\\s+")[0];
                   try {
                       Intent view = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+                      if (yandexController != null) {
+                          try { yandexController.getTransportControls().playFromUri(Uri.parse(url), null); }
+                          catch (Exception ignored) {}
+                      }
                       try {
                           startActivity(new Intent(view).setPackage("ru.yandex.music"));
                       } catch (Exception e) {
@@ -947,7 +951,7 @@ jobs:
           #player,.hero{display:none!important}
           body[data-tab=homeTab]{padding-bottom:calc(var(--nav-h) + 24px)!important}
           body[data-tab=gymTab]{padding-bottom:calc(var(--nav-h) + 96px)!important}
-          #vfHero{display:none;position:relative;height:430px;margin:-6px -14px 14px;overflow:hidden;color:#fff}
+          #vfHero{display:none;position:relative;height:580px;margin:-36px -14px 0;overflow:hidden;color:#fff}
           body[data-tab=homeTab] #vfHero{display:block}
           #vfGl{position:absolute;inset:0;width:100%;height:100%;-webkit-mask:linear-gradient(transparent,#000 14%,#000 76%,transparent);mask:linear-gradient(transparent,#000 14%,#000 76%,transparent)}
           .vf-ui{position:relative;height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;text-align:center;padding:0 24px;text-shadow:0 2px 18px rgba(0,0,0,.65)}
@@ -957,6 +961,7 @@ jobs:
           .vf-artist{font-size:14px;opacity:.7;margin-top:-6px}
           .vf-row{display:flex;gap:14px;align-items:center}
           .day-pill.active{background:#fff!important;color:#000!important}
+          .vf-cap{padding:16px 18px 18px}.vf-cap h2{font-size:24px;margin:0 0 4px}.vf-cap p{margin:0 0 14px;color:var(--muted);line-height:1.45}
           .vf-b{width:50px;height:50px;border-radius:50%;border:0;background:rgba(255,255,255,.12);color:#fff;display:grid;place-items:center;transition:transform .15s}
           .vf-b:active{transform:scale(.9)}.vf-b.main{width:66px;height:66px;background:#fff;color:#000}
           .vf-b svg{width:45%;height:45%;fill:currentColor}
@@ -1025,7 +1030,7 @@ jobs:
           var raw=[0,0,0],env=[0,0,0],peak=[.25,.2,.12],last=0,slow=0,beat=0,soft=0,onsets=[],tempo=1,phase=0;
           window.vfAudio=function(b,m,h){raw=[b,m,h];last=performance.now();
             var rise=b-slow;slow+=(b-slow)*.18;
-            if(rise>.09&&b>.18&&(!onsets.length||last-onsets[onsets.length-1]>270)){beat=Math.min(1,.45+rise*2);onsets.push(last);if(onsets.length>9)onsets.shift();
+            if(rise>.055&&b>.12&&(!onsets.length||last-onsets[onsets.length-1]>270)){beat=Math.min(1,.45+rise*2);onsets.push(last);if(onsets.length>9)onsets.shift();
               if(onsets.length>4){var d=onsets.slice(1).map(function(v,i){return v-onsets[i];}).sort(function(x,y){return x-y;});var med=d[d.length>>1];tempo+=(Math.max(.6,Math.min(1.7,520/med))-tempo)*.3;}}
           };
           window.vfPerm=function(ok){all('.vf-label',function(n){n.textContent=ok?'Моя волна':'Нажми, чтобы волна слышала музыку';n.onclick=ok?null:function(){call('askAudio');};});};
@@ -1036,52 +1041,67 @@ jobs:
             +'float h(vec2 p){return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453);}'
             +'float n(vec2 p){vec2 i=floor(p),f=fract(p);f=f*f*(3.-2.*f);return mix(mix(h(i),h(i+vec2(1,0)),f.x),mix(h(i+vec2(0,1)),h(i+1.),f.x),f.y);}'
             +'float fb(vec2 p){float v=0.,a=.55;for(int i=0;i<4;i++){v+=a*n(p);p=mat2(1.6,1.2,-1.2,1.6)*p;a*=.48;}return v;}'
-            +'void main(){vec2 p=(gl_FragCoord.xy-.5*R)/min(R.x,R.y);float r=length(p);vec2 d=p/(r+.001);'
+            +'void main(){vec2 p=(gl_FragCoord.xy-.5*R)/min(R.x,R.y);p/=1.+K*.08;float r=length(p);vec2 d=p/(r+.001);'
             +'vec2 q=vec2(fb(p*1.7+vec2(T*.21,-T*.13)),fb(p*1.7+vec2(-T*.17,T*.19)+4.));'
             +'float s=fb(p*2.1+q*(1.6+M*1.4)+T*.07);vec3 c=vec3(0);'
             +'for(int i=0;i<3;i++){float k=float(i);vec3 col=i==0?C0:(i==1?C1:C2);'
             +'float w=fb(d*1.4+vec2(k*3.1,T*(.22+k*.05)))-.5;'
-            +'float rad=.23+k*.085+B*.11+K*(.09-k*.02)+w*(.2+M*.34)+(q.x-.5)*.14;'
+            +'float rad=.23+k*.095+B*.19+K*(.15-k*.03)+w*(.24+M*.55)+(q.x-.5)*(.16+M*.2);'
             +'float e=r-rad;float fill=smoothstep(.2,-.22,e);float rim=exp(-abs(e)*(26.-H*9.));'
-            +'c+=col*(fill*(.2+.22*s)+rim*(.22+H*.5+K*.18));}'
+            +'c+=col*(fill*(.09+.17*s)+rim*(.3+H*.55+K*.2));}'
             +'float caus=pow(1.-abs(2.*fb(p*3.+q*2.5-T*.12)-1.),7.);c+=mix(C0,vec3(1),.45)*caus*(.08+H*.55)*smoothstep(.85,.1,r);'
             +'float ray=pow(n(d*5.+T*.3),4.);c+=C1*ray*(K*.55+B*.18)*smoothstep(1.,.25,r)*smoothstep(.2,.5,r);'
-            +'c*=(.38+L*.85)*smoothstep(1.05,.3,r);c=c/(1.+c*.45);c+=(h(gl_FragCoord.xy)-.5)/140.;gl_FragColor=vec4(c,1);}';
+            +'c*=(.55+L*.8+K*.3)*smoothstep(1.2,.46,r);c=c/(1.+c*.45);c+=(h(gl_FragCoord.xy)-.5)/140.;gl_FragColor=vec4(c,1);}';
             var pr=gl.createProgram();
             [[gl.VERTEX_SHADER,'attribute vec2 a;void main(){gl_Position=vec4(a,0,1);}'],[gl.FRAGMENT_SHADER,fs]].forEach(function(x){var s=gl.createShader(x[0]);gl.shaderSource(s,x[1]);gl.compileShader(s);if(!gl.getShaderParameter(s,gl.COMPILE_STATUS))console.error(gl.getShaderInfoLog(s));gl.attachShader(pr,s);});
             gl.linkProgram(pr);gl.useProgram(pr);gl.bindBuffer(gl.ARRAY_BUFFER,gl.createBuffer());gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,3,-1,-1,3]),gl.STATIC_DRAW);
             var loc=gl.getAttribLocation(pr,'a');gl.enableVertexAttribArray(loc);gl.vertexAttribPointer(loc,2,gl.FLOAT,false,0,0);
             ['R','T','B','M','H','K','L','C0','C1','C2'].forEach(function(k){U[k]=gl.getUniformLocation(pr,k);});
           }
-          var raf=0,prevT=0,level=0;
+          var raf=0,prevT=0,level=0,floor=[.5,.5,.5];
           function place(){var h=full.classList.contains('open')?full:hero;if(cv.parentNode!==h)h.insertBefore(cv,h.firstChild);if(!raf)raf=requestAnimationFrame(draw);}
           function draw(now){
             raf=0;if(document.hidden||!gl||(!full.classList.contains('open')&&document.body.getAttribute('data-tab')!=='homeTab'))return;
             var dt=Math.min(.05,(now-prevT)/1000||.016);prevT=now;var live=now-last<350;
-            for(var i=0;i<3;i++){var v=live?raw[i]:0;peak[i]=Math.max(v,peak[i]-dt*.012,.1);v/=peak[i];env[i]+=(v-env[i])*(1-Math.exp(-dt*(v>env[i]?11:3.2)));}
-            beat*=Math.exp(-dt*4.5);soft+=(beat-soft)*(1-Math.exp(-dt*16));
+            for(var i=0;i<3;i++){var v=live?raw[i]:0;peak[i]=Math.max(v,peak[i]-dt*.012,.1);v/=peak[i];floor[i]+=(v-floor[i])*(1-Math.exp(-dt*1.2));v=live?Math.max(0,Math.min(1.25,v*.45+(v-floor[i])*2.2)):0;env[i]+=(v-env[i])*(1-Math.exp(-dt*(v>env[i]?20:6)));}
+            beat*=Math.exp(-dt*5);soft+=(beat-soft)*(1-Math.exp(-dt*24));
             level+=((env[0]+env[1]+env[2])/3-level)*(1-Math.exp(-dt*2.5));
-            phase+=dt*level*tempo*2.1;
+            phase+=dt*tempo*(level*4.5+soft*3);
             col.forEach(function(c,i){for(var j=0;j<3;j++)c[j]+=(target[i][j]-c[j])*(1-Math.exp(-dt*1.4));});
             var w=Math.round(cv.clientWidth*.8),h=Math.round(cv.clientHeight*.8);
             if(w&&h){if(cv.width!==w||cv.height!==h){cv.width=w;cv.height=h;gl.viewport(0,0,w,h);}
               gl.uniform2f(U.R,w,h);gl.uniform1f(U.T,phase);gl.uniform1f(U.B,env[0]);gl.uniform1f(U.M,env[1]);gl.uniform1f(U.H,env[2]);gl.uniform1f(U.K,soft);gl.uniform1f(U.L,level);
               for(i=0;i<3;i++)gl.uniform3fv(U['C'+i],col[i]);gl.drawArrays(gl.TRIANGLES,0,3);
-              all('#vfHero .vf-cover,#vfFull .vf-cover',function(n){n.style.transform='scale('+(1+soft*.05+env[0]*.025)+')';});}
+              all('#vfHero .vf-cover,#vfFull .vf-cover',function(n){n.style.transform='scale('+(1+soft*.09+env[0]*.04)+')';});}
             raf=requestAnimationFrame(draw);
           }
           document.addEventListener('visibilitychange',place);
           new MutationObserver(place).observe(document.body,{attributes:true,attributeFilter:['data-tab']});
-          /* "today in the gym" instead of the check-in */
+          /* own artwork: sunset dunk for training days, night court for rest days */
+          function art(go){
+            var g=go?['#2b0f54','#d92c6a','#ffb03a']:['#050816','#14245c','#3b4fa8'],id=go?'vfS':'vfN';
+            var h='<svg viewBox="0 0 360 240" width="100%" style="display:block"><defs><linearGradient id="'+id+'" x1="0" y1="0" x2="0" y2="1"><stop stop-color="'+g[0]+'"/><stop offset=".62" stop-color="'+g[1]+'"/><stop offset="1" stop-color="'+g[2]+'"/></linearGradient></defs><rect width="360" height="240" fill="url(#'+id+')"/>';
+            h+=go?'<circle cx="190" cy="150" r="78" fill="#ffd45a" opacity=".9"/>':'<circle cx="270" cy="62" r="34" fill="#f4f0d8"/><circle cx="284" cy="52" r="31" fill="#0c1438"/><path d="M40 40h2M92 70h2M150 30h2M205 82h2M325 120h2M60 110h2M120 100h2" stroke="#fff" stroke-width="3" stroke-linecap="round"/>';
+            h+='<path fill="#12081f" d="M0 240V188h24v-22h30v30h22v-42h28v34h30v-18h26v30h44v-26h24v18h34v-34h30v26h28v-14h40v70z"/><path stroke="#12081f" stroke-width="6" fill="none" d="M326 240V66h-24"/><path stroke="#fff" stroke-width="3" fill="none" d="M300 40v44"/><path stroke="#ff7a1a" stroke-width="5" d="M262 84h38"/><path stroke="#fff" stroke-width="1.5" fill="none" opacity=".75" d="M265 85l8 24h16l8-24M273 85l8 24 8-24"/>';
+            if(go)h+='<g fill="none" stroke="#0b0512" stroke-linecap="round" stroke-linejoin="round"><path stroke-width="24" d="M190 92L168 136"/><path stroke-width="15" d="M168 136l30 24-8 36M168 136l-34 20-30-12"/><path stroke-width="11" d="M192 94l30-22 30-10M188 98l-32 6-18-22"/></g><circle cx="203" cy="68" r="14" fill="#0b0512"/><circle cx="262" cy="56" r="16" fill="#ff7a1a"/><path stroke="#5a2400" stroke-width="1.6" fill="none" d="M246 56h32M262 40v32M251 45q12 11 0 22M273 45q-12 11 0 22"/>';
+            else h+='<circle cx="150" cy="208" r="24" fill="#ff7a1a"/><path stroke="#5a2400" stroke-width="2.2" fill="none" d="M126 208h48M150 184v48M134 191q18 17 0 34M166 191q-18 17 0 34"/><ellipse cx="150" cy="234" rx="30" ry="4" fill="#000" opacity=".4"/>';
+            return h+'</svg>';
+          }
+          /* picture card instead of the check-in */
           var baseHome=window.renderHome;
           window.renderHome=function(){
             var out=baseHome.apply(this,arguments);
             var card=[].find.call(document.querySelectorAll('#homeTab .card'),function(c){return c.querySelector('.checkin-grid,.vf-today');});
             var day=S.gym.days.find(function(d){return d.id===S.gym.activeDay;})||S.gym.days[0];
-            if(card&&day){var ct=S.creatine&&dayKey(new Date(S.creatine))===dayKey();
-              card.innerHTML='<div class="vf-today"><h2 class="card-title">Сегодня в зале</h2><div class="muted">'+esc(day.title)+'</div>'+day.exercises.map(function(ex){var a=advice(ex),h=(S.hist[ex.id]||[]).filter(function(e){return e.d<dayKey();}).pop(),up=h&&a.w>bestOf([h]).w;
-                return '<div class="kv"><span style="min-width:0;flex:1">'+esc(ex.name.replace(/^\d+\.\s*/,''))+'</span><b style="white-space:nowrap;'+(up?'color:#fed42b':'')+'">'+(up?'↑ ':'')+a.title+'</b></div>';}).join('')
-                +'<div class="btn-row" style="margin-top:12px"><button class="btn small" onclick="switchTab(\'gymTab\')">Начать тренировку</button><button class="btn small ghost" onclick="toggleCreatine()">'+(ct?'✓ Креатин':'Креатин 5 г')+'</button></div></div>';}
+            if(card){
+              var names=['Вс','Пн','Вт','Ср','Чт','Пт','Сб'],dow=new Date().getDay();
+              function dayFor(n){return S.gym.days.find(function(d){return d.title.indexOf(names[n])===0;});}
+              var today=dayFor(dow),next=null,step=1;for(;step<8&&!next;step++)next=dayFor((dow+step)%7);
+              var ct=S.creatine&&dayKey(new Date(S.creatine))===dayKey();
+              var says=today?['Прыжок строится в зале','Один честный подход за раз','Сегодня чуть сильнее, чем вчера']:['Мышцы растут, пока ты отдыхаешь','Выспись — это тоже тренировка','Сегодня копим силы на кольцо'];
+              card.innerHTML='<div class="vf-today">'+art(!!today)+'<div class="vf-cap"><h2>'+(today?'Сегодня: '+esc(today.title.replace(/^.*?:\s*/,'')):'Сегодня отдых')+'</h2><p>'+says[new Date().getDate()%3]+(!today&&next?'<br>Следующая тренировка: '+esc(next.title):'')+'</p>'
+                +'<div class="btn-row">'+(today?'<button class="btn small" onclick="S.gym.activeDay=\''+today.id+'\';save();switchTab(\'gymTab\')">Начать тренировку</button>':'')+'<button class="btn small ghost" onclick="toggleCreatine()">'+(ct?'✓ Креатин':'Креатин 5 г')+'</button></div></div></div>';
+              card.style.padding='0';card.style.overflow='hidden';}
             return out;
           };
           /* links and export inside the APK */
