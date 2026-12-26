@@ -100,6 +100,18 @@ jobs:
                       <intent-filter><action android:name="android.appwidget.action.APPWIDGET_UPDATE"/></intent-filter>
                       <meta-data android:name="android.appwidget.provider" android:resource="@xml/widget_info"/>
                   </receiver>
+                  <receiver android:name=".FoodWidget" android:exported="true">
+                      <intent-filter><action android:name="android.appwidget.action.APPWIDGET_UPDATE"/></intent-filter>
+                      <meta-data android:name="android.appwidget.provider" android:resource="@xml/food_info"/>
+                  </receiver>
+                  <receiver android:name=".WaterWidget" android:exported="true">
+                      <intent-filter><action android:name="android.appwidget.action.APPWIDGET_UPDATE"/></intent-filter>
+                      <meta-data android:name="android.appwidget.provider" android:resource="@xml/water_info"/>
+                  </receiver>
+                  <receiver android:name=".MusicWidget" android:exported="true">
+                      <intent-filter><action android:name="android.appwidget.action.APPWIDGET_UPDATE"/></intent-filter>
+                      <meta-data android:name="android.appwidget.provider" android:resource="@xml/music_info"/>
+                  </receiver>
               </application>
           </manifest>
           EOF
@@ -186,7 +198,7 @@ jobs:
                               getIntent().removeExtra("start");
                               js("window.vfDiveOpen&&vfDiveOpen()");
                           }
-                          maybeAutoLaunch();
+                          fromWidget();
                       }
                   });
 
@@ -305,6 +317,7 @@ jobs:
                   super.onNewIntent(i);
                   setIntent(i);
                   if (i.getBooleanExtra("start", false)) js("window.vfDiveOpen&&vfDiveOpen()");
+                  fromWidget();
               }
 
               private String quote(String value) {
@@ -466,17 +479,116 @@ jobs:
                   } catch (Exception ignored) {}
               }
 
-              private void maybeAutoLaunch() {
-                  if (autoLaunched) return;
-                  SharedPreferences sp = getPreferences(MODE_PRIVATE);
-                  if (!sp.getBoolean("auto_playlist", true)) return;
-                  String url = sp.getString("playlist_url", "").trim();
-                  if (url.isEmpty()) return;
-                  autoLaunched = true;
-                  openPlaylistUri(url);
+
+              private Uri photoUri;
+    
+              private void fromWidget() {
+                  String go = getIntent().getStringExtra("go");
+                  if ("food".equals(go)) { getIntent().removeExtra("go"); js("window.vfFood&&vfFood()"); }
+              }
+    
+              private void playInPlace(String raw) {
+                  int idx = raw == null ? -1 : raw.indexOf("https://");
+                  if (idx < 0) return;
+                  Uri uri = Uri.parse(raw.substring(idx).split("\\s+")[0]);
+                  MediaController mc = currentController();
+                  PlaybackState ps = mc == null ? null : mc.getPlaybackState();
+                  if (ps == null || (ps.getActions() & PlaybackState.ACTION_PLAY_FROM_URI) == 0) {
+                      js("window.vfPlayFail&&vfPlayFail()");
+                      return;
+                  }
+                  mc.getTransportControls().pause();
+                  handler.postDelayed(() -> mc.getTransportControls().playFromUri(uri, null), 300);
+                  handler.postDelayed(() -> {
+                      PlaybackState now = mc.getPlaybackState();
+                      if (now == null || (now.getState() != PlaybackState.STATE_PLAYING
+                              && now.getState() != PlaybackState.STATE_BUFFERING)) {
+                          js("window.vfPlayFail&&vfPlayFail()");
+                      }
+                  }, 3500);
+              }
+    
+              private void capturePhoto() {
+                  if (android.os.Build.VERSION.SDK_INT < 29) { js("window.vfPick&&vfPick()"); return; }
+                  try {
+                      android.content.ContentValues cv = new android.content.ContentValues();
+                      cv.put("_display_name", "vanyafit-food.jpg");
+                      cv.put("mime_type", "image/jpeg");
+                      photoUri = getContentResolver().insert(
+                              android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv);
+                      Intent i = new Intent(android.provider.MediaStore.ACTION_IMAGE_CAPTURE);
+                      i.putExtra(android.provider.MediaStore.EXTRA_OUTPUT, photoUri);
+                      i.setClipData(android.content.ClipData.newRawUri("photo", photoUri));
+                      i.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+                      startActivityForResult(i, 103);
+                  } catch (Exception e) {
+                      js("window.vfPick&&vfPick()");
+                  }
+              }
+    
+              private void photoResult(int res) {
+                  if (photoUri == null) return;
+                  try {
+                      if (res == RESULT_OK && android.os.Build.VERSION.SDK_INT >= 29) {
+                          Bitmap b = android.graphics.ImageDecoder.decodeBitmap(
+                                  android.graphics.ImageDecoder.createSource(getContentResolver(), photoUri),
+                                  (dec, info, s) -> {
+                                      dec.setAllocator(android.graphics.ImageDecoder.ALLOCATOR_SOFTWARE);
+                                      int w = info.getSize().getWidth(), h = info.getSize().getHeight();
+                                      float k = Math.min(1f, 960f / Math.max(w, h));
+                                      dec.setTargetSize(Math.max(1, (int) (w * k)), Math.max(1, (int) (h * k)));
+                                  });
+                          ByteArrayOutputStream out = new ByteArrayOutputStream();
+                          b.compress(Bitmap.CompressFormat.JPEG, 80, out);
+                          js("window.vfPhoto&&vfPhoto(" + quote("data:image/jpeg;base64,"
+                                  + Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)) + ")");
+                      }
+                  } catch (Exception ignored) {
+                  }
+                  try { getContentResolver().delete(photoUri, null, null); } catch (Exception ignored) {}
+                  photoUri = null;
               }
 
               public class Bridge {
+                  @JavascriptInterface public void playPlaylist(String url) { handler.post(() -> playInPlace(url)); }
+                  @JavascriptInterface public void takePhoto() { handler.post(() -> capturePhoto()); }
+                  @JavascriptInterface public String getProgress() {
+                      try {
+                          MediaController mc = yandexController;
+                          if (mc == null) return "0,0";
+                          PlaybackState ps = mc.getPlaybackState();
+                          MediaMetadata md = mc.getMetadata();
+                          if (ps == null || md == null) return "0,0";
+                          long pos = ps.getPosition();
+                          if (ps.getState() == PlaybackState.STATE_PLAYING) {
+                              pos += (long) ((android.os.SystemClock.elapsedRealtime()
+                                      - ps.getLastPositionUpdateTime()) * ps.getPlaybackSpeed());
+                          }
+                          return pos + "," + md.getLong(MediaMetadata.METADATA_KEY_DURATION);
+                      } catch (Exception e) {
+                          return "0,0";
+                      }
+                  }
+                  @JavascriptInterface public void seek(double ms) {
+                      handler.post(() -> {
+                          MediaController mc = currentController();
+                          if (mc != null) mc.getTransportControls().seekTo((long) ms);
+                      });
+                  }
+                  @JavascriptInterface public void saveStats(String day, int kcal, int protein, int water, int goal) {
+                      getSharedPreferences("widget", 0).edit().putString("day", day).putInt("kcal", kcal)
+                              .putInt("protein", protein).putInt("water", water).putInt("goal", goal).apply();
+                      handler.post(() -> {
+                          FoodWidget.refresh(MainActivity.this);
+                          WaterWidget.refresh(MainActivity.this);
+                      });
+                  }
+                  @JavascriptInterface public int takeWater() {
+                      SharedPreferences sp = getSharedPreferences("widget", 0);
+                      int ml = Widgets.today().equals(sp.getString("pendingDay", "")) ? sp.getInt("pending", 0) : 0;
+                      sp.edit().remove("pending").apply();
+                      return ml;
+                  }
                   @JavascriptInterface public void savePlaylist(String url, boolean autoPlay) {
                       getPreferences(MODE_PRIVATE).edit()
                               .putString("playlist_url", url == null ? "" : url.trim())
@@ -581,6 +693,7 @@ jobs:
                           o.write(pendingExport.getBytes("UTF-8"));
                       } catch (Exception ignored) {}
                   }
+                  if (req == 103) photoResult(res);
                   if (req == 101 && filePathCallback != null) {
                       Uri[] results = null;
                       try { results = WebChromeClient.FileChooserParams.parseResult(res, data); }
@@ -882,7 +995,7 @@ jobs:
               if(document.hidden)return;
               size();
               var W=cv.width,H=cv.height;
-              if(!W||!H){go();return;}
+              if(!W||!H){return;}
               var dt=last?Math.min(.05,(now-last)/1000):.016;last=now;
               elapsed+=dt;
               // ВАЖНО: WebView не получает сырой PCM/FFT Яндекс Музыки.
@@ -1115,7 +1228,7 @@ jobs:
           function playlist(edit){
             var u=call('getPlaylistUrl')||'';
             if(!u||edit){u=prompt('Вставь ссылку на плейлист Яндекс Музыки',u);if(!u)return;call('savePlaylist',u,!!call('getAutoPlaylist'));}
-            if(!edit)call('openPlaylistNow',u);
+            if(!edit)call('playPlaylist',u);
           }
           document.addEventListener('click',function(e){
             var t=e.target.closest('#vfHero [data-a],#vfFull [data-a],#vfMini [data-a]');if(!t)return;var a=t.getAttribute('data-a');
@@ -1129,7 +1242,7 @@ jobs:
           function palette(src,name){
             var seed=0,i;for(i=0;i<name.length;i++)seed=(seed*31+name.charCodeAt(i))%360;
             function set(h){var r=document.documentElement.style;function css(x){return 'rgb('+hsl(x,.95,.66).map(function(v){return Math.round(v*255);}).join(',')+')';}
-              r.setProperty('--accent',css(h[0]));r.setProperty('--accent-2',css(h[1]));r.setProperty('--accent-3',css(h[0]));r.setProperty('--a-rgb',css(h[0]).slice(4,-1));target=[h[0],h[1],h[2],(h[0]+180)%360,(h[1]+90)%360].map(function(x){return hsl(x,.92,.55);});}
+              target=[h[0],h[1],h[2],(h[0]+180)%360,(h[1]+90)%360].map(function(x){return hsl(x,.92,.55);});}
             var fallback=[seed,(seed+45)%360,(seed+300)%360];
             if(!src)return set(fallback);
             var img=new Image();img.onload=function(){
@@ -1155,7 +1268,7 @@ jobs:
           var spec=new Array(12).fill(0),sGoal=spec.slice(),sVel=spec.slice(),sPos=spec.slice(),sPeak=spec.slice(),sArr=new Float32Array(12),hue=0,prevS=new Array(12).fill(0);
           window.vfAudio=function(b,m,h,sp){raw=[b,m,h];spec=sp||[b,b,b,b,m,m,m,m,h,h,h,h];last=performance.now();
             var flux=0;for(var q=0;q<12;q++){flux+=Math.max(0,spec[q]-prevS[q])*(q<4?1.6:.7);prevS[q]=spec[q];}var limit=slow*1.5+.11;slow+=(flux-slow)*.1;
-            if(flux>limit&&(!onsets.length||last-onsets[onsets.length-1]>170)){beat=Math.min(1,.55+(flux-limit)*.6);onsets.push(last);if(onsets.length>9)onsets.shift();
+            if(flux>limit&&(!onsets.length||last-onsets[onsets.length-1]>280/Math.sqrt(wm()))){beat=Math.min(1,.55+(flux-limit)*.6);onsets.push(last);if(onsets.length>9)onsets.shift();
               if(onsets.length>4){var d=onsets.slice(1).map(function(v,i){return v-onsets[i];}).sort(function(x,y){return x-y;});var med=d[d.length>>1];tempo+=(Math.max(.6,Math.min(1.7,520/med))-tempo)*.3;}}
           };
           window.vfPerm=function(ok){all('.vf-label',function(n){n.textContent=ok?'Моя волна':'Нажми, чтобы волна слышала музыку';n.onclick=ok?null:function(){call('askAudio');};});};
@@ -1176,7 +1289,7 @@ jobs:
             +'float s=fb(p*2.1+q*(1.6+M*1.4)+T*.07);vec3 c=vec3(0);'
             +'for(int i=0;i<3;i++){float k=float(i);vec3 col=i==0?C0:(i==1?C1:C2);'
             +'float w=fb(d*1.4+vec2(k*3.1,T*(.22+k*.05)))-.5;'
-            +'float rad=.25+k*.085+bend*(1.-k*.18)+B*.07+K*(.1-k*.022)+w*(.18+M*.2)+(q.x-.5)*.13;'
+            +'float rad=.25+k*.085+bend*(1.-k*.18)+B*.07+K*(.05-k*.011)+w*(.18+M*.2)+(q.x-.5)*.13;'
             +'float e=r-rad;float fill=smoothstep(.2,-.22,e);float rim=exp(-abs(e)*(26.-H*9.));'
             +'c+=col*(fill*(.09+.17*s)+rim*(.3+H*.55+K*.2));}'
             +'float caus=pow(1.-abs(2.*fb(p*3.+q*2.5-T*.12)-1.),7.);c+=mix(C0,vec3(1),.45)*caus*(.08+H*.55)*smoothstep(.85,.1,r);'
@@ -1188,16 +1301,17 @@ jobs:
             var loc=gl.getAttribLocation(pr,'a');gl.enableVertexAttribArray(loc);gl.vertexAttribPointer(loc,2,gl.FLOAT,false,0,0);
             ['R','T','B','M','H','K','L','C0','C1','C2','S[0]'].forEach(function(k){U[k]=gl.getUniformLocation(pr,k);});
           }
+          function wm(){return ({calm:.6,normal:1,sharp:2.4})[localStorage.getItem('vfWave')]||1;}
           var mood=1,calm=1,raf=0,prevT=0,level=0,floor=[.5,.5,.5];
           function place(){var h=$('vfDive')&&$('vfDive').classList.contains('open')?$('vfDive'):full.classList.contains('open')?full:hero;if(cv.parentNode!==h)h.insertBefore(cv,h.firstChild);if(!raf)raf=requestAnimationFrame(draw);}
           function draw(now){
             raf=0;if(document.hidden||!gl||(cv.parentNode===hero&&document.body.getAttribute('data-tab')!=='homeTab'))return;
             var dt=Math.min(.05,(now-prevT)/1000||.016);prevT=now;var live=now-last<350;
-            for(var i=0;i<3;i++){var v=live?raw[i]:0;peak[i]=Math.max(v,peak[i]-dt*.012,.1);v/=peak[i];floor[i]+=(v-floor[i])*(1-Math.exp(-dt*1.2));v=live?Math.max(0,Math.min(1.1,v*.55+(v-floor[i])*1.8)):0;env[i]+=(v-env[i])*(1-Math.exp(-dt*(v>env[i]?32:4.5)));}
-            beat*=Math.exp(-dt*5.5);soft+=(beat-soft)*(1-Math.exp(-dt*(beat>soft?45:12)));
-            for(i=0;i<12;i++){var x=live?spec[i]:0;sPeak[i]=Math.max(x,sPeak[i]-dt*.02,.12);sGoal[i]=Math.max(x/sPeak[i],sGoal[i]*Math.exp(-dt*5));sPos[i]+=(sGoal[i]-sPos[i])*(1-Math.exp(-dt*(sGoal[i]>sPos[i]?28:7)));sArr[i]=Math.max(0,sPos[i]);}
+            for(var i=0;i<3;i++){var v=live?raw[i]:0;peak[i]=Math.max(v,peak[i]-dt*.012,.1);v/=peak[i];floor[i]+=(v-floor[i])*(1-Math.exp(-dt*1.2));v=live?Math.max(0,Math.min(1.1,v*.55+(v-floor[i])*1.8)):0;env[i]+=(v-env[i])*(1-Math.exp(-dt*(v>env[i]?10*wm():3*Math.sqrt(wm()))));}
+            beat*=Math.exp(-dt*5.5);soft+=(beat-soft)*(1-Math.exp(-dt*(beat>soft?12*wm():7)));
+            for(i=0;i<12;i++){var x=live?spec[i]:0;sPeak[i]=Math.max(x,sPeak[i]-dt*.02,.12);sGoal[i]=Math.max(x/sPeak[i],sGoal[i]*Math.exp(-dt*5));sPos[i]+=(sGoal[i]-sPos[i])*(1-Math.exp(-dt*(sGoal[i]>sPos[i]?11*wm():4)));sArr[i]=Math.max(0,sPos[i]);}
             level+=((env[0]+env[1]+env[2])/3-level)*(1-Math.exp(-dt*2.5));
-            calm+=(mood-calm)*(1-Math.exp(-dt*3));phase+=dt*calm*tempo*(level*1.7+soft*.5);hue+=dt*(level*.16+soft*.1);
+            calm+=(mood-calm)*(1-Math.exp(-dt*3));phase+=dt*calm*tempo*(level*1.0+soft*.25)*wm();hue+=dt*(level*.09+soft*.05);
             var step=Math.floor(hue),f=hue-step;f=f*f*(3-2*f);
             col.forEach(function(c,i){var u=target[(step+i)%target.length],n=target[(step+i+1)%target.length];for(var j=0;j<3;j++)c[j]+=(u[j]+(n[j]-u[j])*f-c[j])*(1-Math.exp(-dt*3));});
             var w=Math.round(cv.clientWidth*.8),h=Math.round(cv.clientHeight*.8);
@@ -1330,6 +1444,14 @@ jobs:
             notif();if(dive.classList.contains('open'))paint();
           };
           setInterval(notif,1000);
+          function tint(){
+            if(document.hidden)return;
+            var t=Date.now()/7000,i=Math.floor(t)%target.length,f=t%1,u=target[i],v=target[(i+1)%target.length];
+            var c=[0,1,2].map(function(j){var x=u[j]+(v[j]-u[j])*f;return Math.round((x+(1-x)*.3)*255);}).join(',');
+            var s=document.documentElement.style;
+            s.setProperty('--accent','rgb('+c+')');s.setProperty('--accent-2','rgb('+c+')');s.setProperty('--accent-3','rgb('+c+')');s.setProperty('--a-rgb',c);
+          }
+          setInterval(tint,400);tint();
           renderHome();place();
           })();
           </script>
@@ -1441,6 +1563,351 @@ jobs:
                   v.setOnClickPendingIntent(R.id.root, PendingIntent.getActivity(c, 1, open,
                           PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE));
                   for (int id : ids) m.updateAppWidget(id, v);
+              }
+          }
+          EOF
+
+      - name: Player, food photo and more widgets
+        run: |
+          cat > up.html <<'UP'
+          <style>
+          .btn,.vf-go,.vf-b.main,.chip.active,.day-pill.active,.seg button.active,.meal-seg button.active,.mood-btn.active,.set-chip.done,#player button.on{background:var(--accent)!important;color:#000!important;transition:background-color .4s linear,transform .15s}
+          .btn.ghost,.chip:not(.active),.app-launch-btn,.icon-btn,.vf-pill,.vf-b:not(.main):not([data-d]){background:rgba(var(--a-rgb),.2)!important;color:#fff!important;transition:background-color .4s linear,transform .15s}
+          .btn.danger{background:#c51f3c!important;color:#fff!important}
+          #vfFull .vf-ui{justify-content:flex-end;padding:90px 26px 28px;gap:12px}
+          #vfFull .vf-label{position:absolute;top:52px;left:0;right:0}
+          #vfFull .vf-cover{width:min(80vw,38vh,360px);height:min(80vw,38vh,360px);flex:0 0 auto;border-radius:18px;margin:0 auto auto}
+          #vfFull .vf-title,#vfFull .vf-artist{width:100%;text-align:left}
+          #vfFull .vf-row{gap:26px}
+          #vfFull .vf-b.main{width:76px;height:76px}
+          #vfBar{width:100%}#vfBar input{width:100%;accent-color:var(--accent)}
+          #vfBar div{display:flex;justify-content:space-between;font-size:12px;opacity:.65}
+          #vfLine{position:absolute;left:18px;right:18px;bottom:2px;height:3px;border-radius:3px;background:rgba(255,255,255,.12)}
+          #vfLine i{display:block;height:100%;width:0;background:var(--accent);border-radius:3px}
+          </style>
+          <script>
+          (function(){
+          var N=window.VanyaFitNative||{},$=function(i){return document.getElementById(i);};
+          function call(n){try{return N[n].apply(N,[].slice.call(arguments,1));}catch(e){}}
+
+          /* ---- player ---- */
+          var full=$('vfFull'),mini=$('vfMini'),dur=0,dragging=false;
+          if(full){
+            var row=full.querySelector('.vf-row');
+            row.insertAdjacentHTML('beforebegin','<div id="vfBar"><input type="range" id="vfSeek" min="0" max="1000" value="0" aria-label="Перемотка"><div><span id="vfPos">0:00</span><span id="vfDur">0:00</span></div></div>');
+            $('vfSeek').oninput=function(){dragging=true;$('vfPos').textContent=mmss(this.value/1000*dur);};
+            $('vfSeek').onchange=function(){if(dur)call('seek',this.value/1000*dur);dragging=false;};
+            var sx=0,sy=0;
+            full.addEventListener('touchstart',function(e){sx=e.touches[0].clientX;sy=e.touches[0].clientY;},{passive:true});
+            full.addEventListener('touchend',function(e){
+              if(e.target.id==='vfSeek')return;
+              var dx=e.changedTouches[0].clientX-sx,dy=e.changedTouches[0].clientY-sy;
+              if(Math.abs(dx)>80&&Math.abs(dx)>Math.abs(dy)*1.5)call(dx<0?'next':'prev');
+              else if(dy>110&&dy>Math.abs(dx)*1.5){full.querySelector('[data-a=down]').click();}
+            },{passive:true});
+            var NAMES={calm:'спокойная',normal:'обычная',sharp:'резкая'};
+            function waveText(){var k=localStorage.getItem('vfWave')||'normal';[].forEach.call(document.querySelectorAll('[data-wave]'),function(b){b.textContent='Волна: '+NAMES[k];});}
+            full.querySelector('.vf-ui').insertAdjacentHTML('beforeend','<button class="vf-pill" data-wave></button>');
+            document.addEventListener('click',function(e){
+              if(!e.target.closest('[data-wave]'))return;
+              var k=['calm','normal','sharp'],i=k.indexOf(localStorage.getItem('vfWave')||'normal');
+              localStorage.setItem('vfWave',k[(i+1)%3]);waveText();
+            });
+            waveText();
+          }
+          if(mini){mini.style.position='fixed';mini.insertAdjacentHTML('beforeend','<span id="vfLine"><i></i></span>');}
+          function mmss(ms){var s=Math.max(0,Math.floor(ms/1000));return Math.floor(s/60)+':'+('0'+s%60).slice(-2);}
+          setInterval(function(){
+            if(document.hidden)return;
+            var p=String(call('getProgress')||'0,0').split(','),pos=+p[0]||0;dur=Math.max(0,+p[1]||0);
+            var f=dur?Math.min(1,pos/dur):0;
+            var l=document.querySelector('#vfLine i');if(l)l.style.width=(f*100)+'%';
+            if($('vfSeek')&&!dragging){$('vfSeek').value=Math.round(f*1000);$('vfPos').textContent=mmss(pos);$('vfDur').textContent=mmss(dur);}
+          },500);
+          window.vfPlayFail=function(){
+            if(confirm('Яндекс Музыка не дала включить плейлист из приложения. Открыть его там один раз?'))call('openPlaylistNow',call('getPlaylistUrl'));
+          };
+
+          /* ---- food: my dishes and photo ---- */
+          S.dishes=S.dishes||[];
+          function addDish(d){
+            S.mealEntries.unshift({id:uid(),meal:S.activeMealType||'breakfast',desc:d.desc,kcal:d.kcal,p:d.p,f:d.f,c:d.c,time:fmtTime(Date.now()),d:dayKey()});
+            touchStreak();save();renderHome();toast('Записано ✅');
+          }
+          function form(d,note){
+            d=d||{};
+            openModal('<h3>Еда</h3>'+(note?'<div class="muted">'+esc(note)+'</div>':'')+
+              '<label class="lbl">Название</label><input type="text" id="dN" value="'+esc(d.desc||'')+'">'+
+              '<div class="two-col"><div><label class="lbl">Ккал</label><input type="number" id="dK" value="'+(d.kcal||'')+'"></div><div><label class="lbl">Белки</label><input type="number" id="dP" value="'+(d.p||'')+'"></div></div>'+
+              '<div class="two-col"><div><label class="lbl">Жиры</label><input type="number" id="dF" value="'+(d.f||'')+'"></div><div><label class="lbl">Углеводы</label><input type="number" id="dC" value="'+(d.c||'')+'"></div></div>'+
+              '<div class="kv"><span>Запомнить в «Мои блюда»</span><input type="checkbox" id="dS" checked></div>'+
+              '<button class="btn wide" id="dOk">Записать</button>');
+            $('dOk').onclick=function(){
+              var x={desc:$('dN').value.trim()||'Еда',kcal:+$('dK').value||0,p:+$('dP').value||0,f:+$('dF').value||0,c:+$('dC').value||0};
+              if($('dS').checked){S.dishes=[x].concat(S.dishes.filter(function(y){return y.desc!==x.desc;})).slice(0,12);}
+              closeModal();addDish(x);
+            };
+          }
+          window.addMealEntry=function(){var i=$('unifiedMealDesc');form({desc:i?i.value.trim():''});};
+          window.openKbzhuModal=function(){form();};
+          function analyze(url){
+            var p=S.ai.provider,key=S.ai.key;
+            if(!key||(p!=='gemini'&&p!=='openrouter')){form({},'Для разбора фото выбери в «Ещё» gemini или openrouter и впиши ключ. Пока можно записать вручную.');return;}
+            var model=S.ai.model&&!/^deepseek/.test(S.ai.model)?S.ai.model:(p==='gemini'?'gemini-flash-latest':'openai/gpt-4o-mini');
+            var q='Определи еду на фото и примерно оцени порцию. Ответь только JSON: {"desc":"название по-русски","kcal":число,"p":число,"f":число,"c":число}';
+            var gem=p==='gemini',headers={'Content-Type':'application/json'},endpoint,body;
+            if(gem){
+              endpoint=S.ai.base||'https://generativelanguage.googleapis.com/v1beta/models/'+model+':generateContent';
+              headers['x-goog-api-key']=key;
+              body={contents:[{parts:[{text:q},{inline_data:{mime_type:'image/jpeg',data:url.split(',')[1]}}]}]};
+            }else{
+              endpoint=S.ai.base||'https://openrouter.ai/api/v1/chat/completions';
+              headers.Authorization='Bearer '+key;
+              body={model:model,messages:[{role:'user',content:[{type:'text',text:q},{type:'image_url',image_url:{url:url}}]}]};
+            }
+            toast('Смотрю на фото…');
+            fetch(endpoint,{method:'POST',headers:headers,body:JSON.stringify(body)})
+            .then(function(r){if(!r.ok)throw new Error('ошибка '+r.status);return r.json();})
+            .then(function(j){
+              var t=gem?j.candidates[0].content.parts[0].text:j.choices[0].message.content;
+              form(JSON.parse(t.match(/\{[\s\S]*\}/)[0]),'Это примерная оценка по фото. Проверь и поправь.');
+            })
+            .catch(function(e){form({},'Не получилось разобрать фото ('+e.message+'). Впиши вручную.');});
+          }
+          window.vfPhoto=analyze;
+          var pick=document.createElement('input');pick.type='file';pick.accept='image/*';pick.style.display='none';document.body.appendChild(pick);
+          pick.onchange=function(){var f=pick.files[0];if(f)compressImage(f,960,.8,analyze);pick.value='';};
+          window.vfPick=function(){pick.click();};
+          window.vfFood=function(){switchTab('homeTab');call('takePhoto');};
+          window.pickDraftMealPhoto=function(){call('takePhoto');};
+          window.analyzeDraftMeal=function(){pick.click();};
+          var baseHome=window.renderHome;
+          window.renderHome=function(){
+            var out=baseHome.apply(this,arguments);
+            var inp=$('unifiedMealDesc');
+            if(inp){
+              var card=inp.closest('.card');
+              [].forEach.call(card.querySelectorAll('.btn-row button'),function(b){
+                var a=b.getAttribute('onclick')||'';
+                if(a.indexOf('pickDraft')>=0)b.textContent='📷 Сфоткать';
+                if(a.indexOf('analyzeDraft')>=0)b.textContent='🖼 Из галереи';
+              });
+              var old=card.querySelector('.vf-dishes');if(old)old.remove();
+              if(S.dishes.length){
+                var box=document.createElement('div');box.className='chips vf-dishes';box.style.marginTop='10px';
+                S.dishes.forEach(function(d){var b=document.createElement('button');b.className='chip';b.textContent=d.desc+' • '+d.kcal;b.onclick=function(){addDish(d);};box.appendChild(b);});
+                card.appendChild(box);
+              }
+            }
+            return out;
+          };
+
+          /* ---- widgets sync ---- */
+          var sent='';
+          window.vfSync=function(){
+            var w=+call('takeWater')||0;if(w>0)addWater(w);
+            var m=todayMacros(),a=[dayKey(),Math.round(m.kcal),Math.round(m.p),Math.round(waterToday()),S.waterGoal||3000],k=a.join();
+            if(k!==sent){sent=k;call.apply(null,['saveStats'].concat(a));}
+          };
+          document.addEventListener('visibilitychange',function(){if(!document.hidden)vfSync();});
+          setInterval(function(){if(!document.hidden)vfSync();},2000);
+          renderHome();vfSync();
+          })();
+          </script>
+          UP
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("app/src/main/assets/index.html")
+          h = p.read_text(encoding="utf-8")
+          i = h.rfind("</body>")
+          assert i > 0
+          p.write_text(h[:i] + Path("up.html").read_text(encoding="utf-8") + h[i:], encoding="utf-8")
+          PY
+          mkdir -p app/src/main/res/drawable app/src/main/res/layout app/src/main/res/xml app/src/main/java/com/vanya/vanyafit
+          cat > app/src/main/res/drawable/widget_btn.xml <<'EOF'
+          <shape xmlns:android="http://schemas.android.com/apk/res/android"><solid android:color="#FED42B"/><corners android:radius="22dp"/></shape>
+          EOF
+          cat > app/src/main/res/layout/food.xml <<'EOF'
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android" android:id="@+id/food_root" android:layout_width="match_parent" android:layout_height="match_parent" android:orientation="vertical" android:gravity="center" android:padding="10dp" android:background="@drawable/widget_bg">
+              <TextView android:id="@+id/food_title" android:layout_width="match_parent" android:layout_height="wrap_content" android:gravity="center" android:textColor="#FFFFFF" android:textSize="17sp" android:textStyle="bold"/><TextView android:id="@+id/food_sub" android:layout_width="match_parent" android:layout_height="wrap_content" android:gravity="center" android:textColor="#C9B8E8" android:textSize="13sp" /><LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="horizontal"><TextView android:id="@+id/food_photo" android:layout_width="0dp" android:layout_weight="1" android:layout_height="44dp" android:layout_margin="3dp" android:gravity="center" android:background="@drawable/widget_btn" android:textColor="#000000" android:textSize="16sp" android:textStyle="bold" android:text="📷 Сфоткать еду"/></LinearLayout>
+          </LinearLayout>
+          EOF
+          cat > app/src/main/res/layout/water.xml <<'EOF'
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android" android:id="@+id/water_root" android:layout_width="match_parent" android:layout_height="match_parent" android:orientation="vertical" android:gravity="center" android:padding="10dp" android:background="@drawable/widget_bg">
+              <TextView android:id="@+id/water_title" android:layout_width="match_parent" android:layout_height="wrap_content" android:gravity="center" android:textColor="#FFFFFF" android:textSize="17sp" android:textStyle="bold"/><LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="horizontal"><TextView android:id="@+id/water_add" android:layout_width="0dp" android:layout_weight="1" android:layout_height="44dp" android:layout_margin="3dp" android:gravity="center" android:background="@drawable/widget_btn" android:textColor="#000000" android:textSize="16sp" android:textStyle="bold" android:text="+250 мл"/></LinearLayout>
+          </LinearLayout>
+          EOF
+          cat > app/src/main/res/layout/music.xml <<'EOF'
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android" android:id="@+id/music_root" android:layout_width="match_parent" android:layout_height="match_parent" android:orientation="vertical" android:gravity="center" android:padding="10dp" android:background="@drawable/widget_bg">
+              <TextView android:id="@+id/music_title" android:layout_width="match_parent" android:layout_height="wrap_content" android:gravity="center" android:textColor="#FFFFFF" android:textSize="14sp" android:maxLines="1"/><LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="horizontal"><TextView android:id="@+id/music_prev" android:layout_width="0dp" android:layout_weight="1" android:layout_height="44dp" android:layout_margin="3dp" android:gravity="center" android:background="@drawable/widget_btn" android:textColor="#000000" android:textSize="16sp" android:textStyle="bold" android:text="⏮"/><TextView android:id="@+id/music_play" android:layout_width="0dp" android:layout_weight="1" android:layout_height="44dp" android:layout_margin="3dp" android:gravity="center" android:background="@drawable/widget_btn" android:textColor="#000000" android:textSize="16sp" android:textStyle="bold" android:text="⏯"/><TextView android:id="@+id/music_next" android:layout_width="0dp" android:layout_weight="1" android:layout_height="44dp" android:layout_margin="3dp" android:gravity="center" android:background="@drawable/widget_btn" android:textColor="#000000" android:textSize="16sp" android:textStyle="bold" android:text="⏭"/></LinearLayout>
+          </LinearLayout>
+          EOF
+          cat > app/src/main/res/xml/food_info.xml <<'EOF'
+          <appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android" android:minWidth="180dp" android:minHeight="80dp" android:updatePeriodMillis="1800000" android:initialLayout="@layout/food" android:resizeMode="horizontal|vertical" android:widgetCategory="home_screen"/>
+          EOF
+          cat > app/src/main/res/xml/water_info.xml <<'EOF'
+          <appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android" android:minWidth="180dp" android:minHeight="80dp" android:updatePeriodMillis="1800000" android:initialLayout="@layout/water" android:resizeMode="horizontal|vertical" android:widgetCategory="home_screen"/>
+          EOF
+          cat > app/src/main/res/xml/music_info.xml <<'EOF'
+          <appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android" android:minWidth="180dp" android:minHeight="80dp" android:updatePeriodMillis="1800000" android:initialLayout="@layout/music" android:resizeMode="horizontal|vertical" android:widgetCategory="home_screen"/>
+          EOF
+          cat > app/src/main/java/com/vanya/vanyafit/Widgets.java <<'EOF'
+          package com.vanya.vanyafit;
+
+          import android.app.PendingIntent;
+          import android.appwidget.AppWidgetManager;
+          import android.appwidget.AppWidgetProvider;
+          import android.content.ComponentName;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.media.MediaMetadata;
+          import android.media.session.MediaController;
+          import android.media.session.MediaSessionManager;
+          import android.media.session.PlaybackState;
+          import android.widget.RemoteViews;
+
+          class Widgets {
+              static String today() {
+                  return new java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).format(new java.util.Date());
+              }
+              static void show(Context c, Class<?> who, RemoteViews v) {
+                  AppWidgetManager.getInstance(c).updateAppWidget(new ComponentName(c, who), v);
+              }
+              static PendingIntent self(Context c, Class<?> who, String action, int code) {
+                  return PendingIntent.getBroadcast(c, code, new Intent(c, who).setAction(action),
+                          PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+              }
+              static PendingIntent open(Context c, String go, int code) {
+                  return PendingIntent.getActivity(c, code, new Intent(c, MainActivity.class).putExtra("go", go),
+                          PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/vanya/vanyafit/FoodWidget.java <<'EOF'
+          package com.vanya.vanyafit;
+
+          import android.app.PendingIntent;
+          import android.appwidget.AppWidgetManager;
+          import android.appwidget.AppWidgetProvider;
+          import android.content.ComponentName;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.media.MediaMetadata;
+          import android.media.session.MediaController;
+          import android.media.session.MediaSessionManager;
+          import android.media.session.PlaybackState;
+          import android.widget.RemoteViews;
+
+          public class FoodWidget extends AppWidgetProvider {
+              @Override public void onUpdate(Context c, AppWidgetManager m, int[] ids) { refresh(c); }
+              static void refresh(Context c) {
+                  SharedPreferences sp = c.getSharedPreferences("widget", 0);
+                  boolean now = Widgets.today().equals(sp.getString("day", ""));
+                  RemoteViews v = new RemoteViews(c.getPackageName(), R.layout.food);
+                  v.setTextViewText(R.id.food_title, (now ? sp.getInt("kcal", 0) : 0) + " ккал");
+                  v.setTextViewText(R.id.food_sub, "белки " + (now ? sp.getInt("protein", 0) : 0) + " г");
+                  v.setOnClickPendingIntent(R.id.food_photo, Widgets.open(c, "food", 20));
+                  v.setOnClickPendingIntent(R.id.food_root, Widgets.open(c, "home", 21));
+                  Widgets.show(c, FoodWidget.class, v);
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/vanya/vanyafit/WaterWidget.java <<'EOF'
+          package com.vanya.vanyafit;
+
+          import android.app.PendingIntent;
+          import android.appwidget.AppWidgetManager;
+          import android.appwidget.AppWidgetProvider;
+          import android.content.ComponentName;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.media.MediaMetadata;
+          import android.media.session.MediaController;
+          import android.media.session.MediaSessionManager;
+          import android.media.session.PlaybackState;
+          import android.widget.RemoteViews;
+
+          public class WaterWidget extends AppWidgetProvider {
+              @Override public void onUpdate(Context c, AppWidgetManager m, int[] ids) { refresh(c); }
+              @Override public void onReceive(Context c, Intent i) {
+                  if ("add".equals(i.getAction())) {
+                      SharedPreferences sp = c.getSharedPreferences("widget", 0);
+                      String today = Widgets.today();
+                      int old = today.equals(sp.getString("pendingDay", "")) ? sp.getInt("pending", 0) : 0;
+                      sp.edit().putString("pendingDay", today).putInt("pending", old + 250).apply();
+                      refresh(c);
+                  } else {
+                      super.onReceive(c, i);
+                  }
+              }
+              static void refresh(Context c) {
+                  SharedPreferences sp = c.getSharedPreferences("widget", 0);
+                  String today = Widgets.today();
+                  int water = today.equals(sp.getString("day", "")) ? sp.getInt("water", 0) : 0;
+                  if (today.equals(sp.getString("pendingDay", ""))) water += sp.getInt("pending", 0);
+                  RemoteViews v = new RemoteViews(c.getPackageName(), R.layout.water);
+                  v.setTextViewText(R.id.water_title, "💧 " + water + " / " + sp.getInt("goal", 3000) + " мл");
+                  v.setOnClickPendingIntent(R.id.water_add, Widgets.self(c, WaterWidget.class, "add", 30));
+                  v.setOnClickPendingIntent(R.id.water_root, Widgets.open(c, "home", 31));
+                  Widgets.show(c, WaterWidget.class, v);
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/vanya/vanyafit/MusicWidget.java <<'EOF'
+          package com.vanya.vanyafit;
+
+          import android.app.PendingIntent;
+          import android.appwidget.AppWidgetManager;
+          import android.appwidget.AppWidgetProvider;
+          import android.content.ComponentName;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.media.MediaMetadata;
+          import android.media.session.MediaController;
+          import android.media.session.MediaSessionManager;
+          import android.media.session.PlaybackState;
+          import android.widget.RemoteViews;
+
+          public class MusicWidget extends AppWidgetProvider {
+              @Override public void onUpdate(Context c, AppWidgetManager m, int[] ids) { refresh(c, control(c, "")); }
+              @Override public void onReceive(Context c, Intent i) {
+                  String a = i.getAction();
+                  if ("prev".equals(a) || "play".equals(a) || "next".equals(a)) refresh(c, control(c, a));
+                  else super.onReceive(c, i);
+              }
+              private static String control(Context c, String action) {
+                  try {
+                      MediaSessionManager msm = (MediaSessionManager) c.getSystemService(Context.MEDIA_SESSION_SERVICE);
+                      for (MediaController mc : msm.getActiveSessions(new ComponentName(c, NotifyService.class))) {
+                          if (!"ru.yandex.music".equals(mc.getPackageName())) continue;
+                          PlaybackState ps = mc.getPlaybackState();
+                          if (action.equals("prev")) mc.getTransportControls().skipToPrevious();
+                          else if (action.equals("next")) mc.getTransportControls().skipToNext();
+                          else if (action.equals("play")) {
+                              if (ps != null && ps.getState() == PlaybackState.STATE_PLAYING) mc.getTransportControls().pause();
+                              else mc.getTransportControls().play();
+                          }
+                          MediaMetadata md = mc.getMetadata();
+                          String title = md == null ? null : md.getString(MediaMetadata.METADATA_KEY_TITLE);
+                          return title == null ? "Яндекс Музыка" : title;
+                      }
+                  } catch (SecurityException e) {
+                      return "Дай доступ к уведомлениям";
+                  }
+                  return "Музыка не запущена";
+              }
+              static void refresh(Context c, String title) {
+                  RemoteViews v = new RemoteViews(c.getPackageName(), R.layout.music);
+                  v.setTextViewText(R.id.music_title, title);
+                  v.setOnClickPendingIntent(R.id.music_prev, Widgets.self(c, MusicWidget.class, "prev", 40));
+                  v.setOnClickPendingIntent(R.id.music_play, Widgets.self(c, MusicWidget.class, "play", 41));
+                  v.setOnClickPendingIntent(R.id.music_next, Widgets.self(c, MusicWidget.class, "next", 42));
+                  v.setOnClickPendingIntent(R.id.music_root, Widgets.open(c, "home", 43));
+                  Widgets.show(c, MusicWidget.class, v);
               }
           }
           EOF
