@@ -159,7 +159,8 @@ patch(main, "@JavascriptInterface public void openNotificationSettings()", '''@J
 
 addon = r'''<style>
 [onclick*="launchNativeApp"]{display:none!important}
-.vf-map svg{width:100%;max-height:300px}
+.vf-map svg{width:100%;max-height:330px}
+button.vf-add{margin-bottom:12px}
 .vf-map .chips{margin-top:8px}
 </style>
 <script>
@@ -167,9 +168,11 @@ addon = r'''<style>
 var N=window.VanyaFitNative||{},$=function(i){return document.getElementById(i);};
 var NAMES={chest:'Грудь',back:'Спина',delts:'Плечи',bi:'Бицепс',tri:'Трицепс',abs:'Пресс',low:'Поясница',glutes:'Ягодицы',quads:'Квадрицепс',hams:'Задняя бедра',calves:'Икры'};
 var MAP={bench_bar:{chest:1,tri:.5,delts:.5},bench_inc:{chest:1,delts:.5,tri:.5},pec_deck:{chest:1},row_cable:{back:1,bi:.5},row_db:{back:1,bi:.5},lat_pull:{back:1,bi:.5},face_pull:{delts:1,back:.5},lat_raise:{delts:1},smith_press:{delts:1,tri:.5},tri_push:{tri:1},bi_curl:{bi:1},hang_core:{abs:1,low:.5},wall_sit:{quads:1},box_jump:{quads:1,glutes:.5,calves:.5},med_jump:{quads:1,glutes:.5,calves:.5},approach_jump:{quads:1,glutes:.5,calves:1},back_squat:{quads:1,glutes:1,low:.5},hip_thrust:{glutes:1,hams:.5},leg_press:{quads:1,glutes:.5},leg_curl:{hams:1},calf_raise:{calves:1}};
-/* [мышца, x, y, rx, ry]; левая половина, правая отражается */
-var FRONT=[['delts',31,52,9,10],['chest',48,60,13,10],['bi',24,76,6,14],['abs',53,93,7,21],['quads',47,152,10,28],['calves',46,207,6,20]];
-var BACK=[['delts',31,52,9,10],['back',49,72,12,22],['tri',24,76,6,14],['low',53,103,7,11],['glutes',49,125,11,11],['hams',47,162,9,22],['calves',46,207,7,20]];
+/* левая половина тела, правая отражается */
+var BODY='M60 30H54L53 38C47 42 40 42 35 46C28 48 25 56 25 64L21 88L16 106L11 130L9 142L15 145L20 133L27 108L32 92L38 70L43 92C44 102 43 108 41 118C37 134 36 152 40 176L42 186C39 200 40 212 45 232L41 244H54V230C58 212 58 198 55 186L57 166L60 132Z';
+var DELT='M42 45C31 44 26 53 27 66C34 63 40 57 44 48Z',ARM='M23 94L14 127L19 130L30 98Z';
+var FRONT=[['delts',DELT],['chest','M59 49C52 45 45 46 42 52C38 62 43 72 51 72C56 72 59 69 59 67Z'],['bi','M31 66C27 71 24 81 25 89C30 91 34 83 36 73C37 66 34 63 31 66Z'],['',ARM],['abs','M52 75H59V83H51ZM51 85H59V94H51ZM52 96H59V113L53 107Z'],['','M43 75L49 77L50 106L44 112C46 100 45 88 43 75Z'],['quads','M44 121C38 137 37 158 44 178L49 180C46 160 45 140 44 121ZM47 122C47 142 48 163 52 178C57 176 58 160 58 134Z'],['calves','M43 189C40 200 42 212 47 223C47 211 47 199 43 189ZM53 189C50 198 50 210 51 220C55 210 56 198 53 189Z']];
+var BACK=[['back','M59 37L53 41L43 45C50 50 55 60 59 74ZM42 57C39 68 45 84 52 96L59 92V78C55 65 49 57 42 57Z'],['delts',DELT],['tri','M32 66C27 70 24 81 24 91C30 93 35 82 37 71C37 65 34 63 32 66Z'],['',ARM],['low','M53 99L59 95V113L51 111Z'],['glutes','M59 115C50 112 43 118 42 129C44 139 53 141 59 135Z'],['hams','M43 142C39 156 41 169 45 181L49 179L50 143ZM52 143L51 179L55 178C58 166 59 152 58 140Z'],['calves','M45 188C39 195 39 208 47 220C50 213 50 199 45 188ZM52 188C50 199 50 212 51 220C56 210 58 197 52 188Z']];
 var mode='week';
 function weekStart(){var d=new Date();d.setDate(d.getDate()-(d.getDay()+6)%7);return dayKey(d);}
 function load(m){
@@ -180,16 +183,16 @@ function load(m){
   return {o:o,date:last};
 }
 function body(list,o,dx,max){
-  function part(p,x){var v=o[p[0]]||0;return '<ellipse cx="'+x+'" cy="'+p[2]+'" rx="'+p[3]+'" ry="'+p[4]+'" fill="'+(v?'rgb(255,122,26)':'#fff')+'" fill-opacity="'+(v?Math.min(1,.35+v/max*.65):.12)+'"/>';}
-  return '<g transform="translate('+dx+')"><circle cx="60" cy="24" r="14" fill="#fff" fill-opacity=".18"/>'+list.map(function(p){return part(p,p[1])+part(p,120-p[1]);}).join('')+'</g>';
+  var half='<path d="'+BODY+'" fill="#3a3a40"/>'+list.map(function(p){var v=o[p[0]]||0;return '<path d="'+p[1]+'" fill="'+(v?'#ff2a2a':'#77777f')+'" fill-opacity="'+(v?Math.min(1,.6+v/max*.4):1)+'" stroke="#151517" stroke-width=".8"/>';}).join('');
+  return '<g transform="translate('+dx+')"><ellipse cx="60" cy="18" rx="10" ry="13" fill="#55555c"/>'+half+'<g transform="matrix(-1 0 0 1 120 0)">'+half+'</g></g>';
 }
 function mapHtml(m){
   var r=load(m),o=r.o,max=m==='week'?10:5;
   var chips=Object.keys(o).sort(function(a,b){return o[b]-o[a];}).map(function(k){return '<span class="chip">'+NAMES[k]+' '+Math.round(o[k]*10)/10+'</span>';}).join('');
-  return '<svg viewBox="0 0 250 235" role="img" aria-label="Карта мышц, спереди и сзади">'+body(FRONT,o,0,max)+body(BACK,o,130,max)+'</svg>'
+  return '<svg viewBox="0 0 250 248" role="img" aria-label="Карта мышц, спереди и сзади">'+body(FRONT,o,0,max)+body(BACK,o,130,max)+'</svg>'
     +(chips?'<div class="muted">Подходы по мышцам'+(m!=='week'?', '+fmtShortDate(r.date):' за неделю')+'</div><div class="chips">'+chips+'</div>':'<div class="muted">Отметь подход, и мышцы загорятся.</div>');
 }
-function tiktok(){if(!N.canFloat){toast('Окно работает только в APK');return;}if(N.canFloat()){sync();N.openTikTok();}else toast('Разреши показ поверх приложений и нажми ещё раз');}
+function tiktok(){if(!N.canFloat){toast('Окно работает только в APK');return;}if(N.canFloat()){if(!S.gym.workoutStart)startWorkout();sent='';sync();N.openTikTok();}else toast('Разреши показ поверх приложений и нажми ещё раз');}
 var base=window.renderGym;
 window.renderGym=function(){
   var el=$('gymTab');[].forEach.call(el.querySelectorAll('.vf-add'),function(n){n.remove();});
