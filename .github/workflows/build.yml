@@ -1687,11 +1687,15 @@ jobs:
             var inp=$('unifiedMealDesc');
             if(inp){
               var card=inp.closest('.card');
+              watchCard(card);
               [].forEach.call(card.querySelectorAll('.btn-row button'),function(b){
                 var a=b.getAttribute('onclick')||'';
                 if(a.indexOf('pickDraft')>=0)b.textContent='📷 Сфоткать';
                 if(a.indexOf('analyzeDraft')>=0)b.textContent='🖼 Из галереи';
               });
+              if(!card.querySelector('.vf-count')){
+                var cb=document.createElement('button');cb.className='btn wide vf-count';cb.style.marginTop='10px';cb.textContent='✨ Посчитать по описанию';cb.onclick=countText;card.appendChild(cb);
+              }
               var old=card.querySelector('.vf-dishes');if(old)old.remove();
               if(S.dishes.length){
                 var box=document.createElement('div');box.className='chips vf-dishes';box.style.marginTop='10px';
@@ -1701,6 +1705,107 @@ jobs:
             }
             return out;
           };
+
+          /* ---- AI: fast DeepSeek, typing state, food by text ---- */
+          var rawFetch=window.fetch.bind(window);
+          window.fetch=function(u,o){
+            if(o&&o.body&&String(u).indexOf('api.deepseek.com')>=0){
+              try{var b=JSON.parse(o.body);
+                if(!b.model||/^deepseek-(chat|reasoner|v4-flash)$/.test(b.model))b.model='deepseek-flash';
+                b.thinking={type:'disabled'};
+                o=Object.assign({},o,{body:JSON.stringify(b)});
+              }catch(e){}
+            }
+            return rawFetch(u,o);
+          };
+          function ask(system,msgs){
+            var p=S.ai.provider,gem=p==='gemini',ep=aiEndpoints(),h={'Content-Type':'application/json'},url=ep.url,body;
+            if(gem){
+              h['x-goog-api-key']=S.ai.key;
+              body={system_instruction:{parts:[{text:system}]},contents:msgs.map(function(m){return{role:m.role==='assistant'?'model':'user',parts:[{text:m.content}]};})};
+            }else{
+              h.Authorization='Bearer '+S.ai.key;
+              body={model:ep.model,messages:[{role:'system',content:system}].concat(msgs)};
+            }
+            var stop=new AbortController(),t=setTimeout(function(){stop.abort();},45000);
+            return window.fetch(url,{method:'POST',headers:h,body:JSON.stringify(body),signal:stop.signal}).then(function(r){
+              if(!r.ok)throw new Error(r.status===401?'неверный ключ':r.status===402?'на счёте нет денег':r.status===429?'слишком много запросов':'ошибка '+r.status);
+              return r.json();
+            }).then(function(j){clearTimeout(t);return gem?j.candidates[0].content.parts[0].text:j.choices[0].message.content;},
+              function(e){clearTimeout(t);throw new Error(e.name==='AbortError'?'нет ответа 45 секунд':e.message);});
+          }
+          var waiting=false;
+          window.sendCoach=function(text){
+            text=(text||'').trim();if(!text||waiting)return;
+            var inp=$('coachInp');if(inp)inp.value='';
+            S.coach.push({role:'user',text:text});
+            if(!S.ai.key){S.coach.push({role:'ai',text:'Укажи API-ключ в «Ещё».'});save();renderCoach();return;}
+            var msgs=S.coach.filter(function(m){return m.text.indexOf('⚠️')!==0;}).slice(-10).map(function(m){return{role:m.role==='ai'?'assistant':'user',content:m.text};});
+            var note={role:'ai',text:'Печатаю…'};S.coach.push(note);waiting=true;renderCoach();
+            var sys=aiSystem()+' Отвечай именно на заданный вопрос и давай конкретику: упражнения, подходы, повторы, время. До 8 предложений. Если данных не хватает, задай один уточняющий вопрос.'+RULE+' '+summary();
+            ask(sys,msgs).then(function(a){note.text=a;},function(e){note.text='⚠️ '+e.message;})
+            .then(function(){waiting=false;save();if(currentTab==='coachTab')renderCoach();});
+          };
+          function countText(){
+            var i=$('unifiedMealDesc'),d=i?i.value.trim():'';
+            if(!d){toast('Напиши, что съел, например: гречка 200 г и курица 150 г');return;}
+            if(!S.ai.key){form({desc:d},'Укажи API-ключ в «Ещё» или впиши цифры сам.');return;}
+            toast('Считаю…');
+            ask('Ты оцениваешь еду. Ответь только JSON: {"kcal":число,"p":число,"f":число,"c":число}. Если вес не указан, бери обычную порцию.',[{role:'user',content:d}])
+            .then(function(t){var x=JSON.parse(t.match(/\{[\s\S]*\}/)[0]);x.desc=d;form(x,'Примерная оценка. Проверь и поправь.');})
+            .catch(function(e){form({desc:d},'Не получилось посчитать ('+e.message+'). Впиши вручную.');});
+          }
+
+          /* ---- DeepSeek watches the day ---- */
+          function exName(id){var e=findEx(id);return e?e.name:id;}
+          function parts(){
+            var o={},sl=S.sleep.history.slice(-1)[0],w=S.weights.slice(-1)[0];
+            if(sl)o['sleep:'+sl.bed]='Сон '+sl.date+': '+sl.hours+' ч';
+            if(w)o['weight:'+w.date+':'+w.w]='Вес '+w.date+': '+w.w+' кг';
+            S.mealEntries.filter(function(m){return m.d===dayKey();}).forEach(function(m){o['meal:'+m.id]='Еда: '+m.desc+', '+m.kcal+' ккал, белки '+m.p+' г';});
+            Object.keys(S.hist||{}).forEach(function(id){var e=S.hist[id].slice(-1)[0];if(e&&e.d===dayKey())o['ex:'+id+':'+setsText(e)]='Упражнение '+exName(id)+': '+setsText(e);});
+            var wt=Math.round(waterToday());if(wt)o['water:'+wt]='Вода за сегодня: '+wt+' мл из '+(S.waterGoal||3000);
+            return o;
+          }
+          function summary(){
+            var m=todayMacros(),sleep=S.sleep.history.slice(-5).map(function(x){return x.date+' '+x.hours+'ч';}).join('; ');
+            var weight=S.weights.slice(-5).map(function(x){return x.date+' '+x.w+'кг';}).join('; ');
+            var ex=Object.keys(S.hist||{}).map(function(id){return exName(id)+': '+S.hist[id].slice(-3).map(function(e){return e.d+' '+setsText(e);}).join(' | ');}).slice(0,20).join('; ');
+            return 'Сегодня '+dayKey()+'. Сон: '+(sleep||'нет записей')+'. Вес: '+(weight||'нет записей')+'. Еда сегодня: '+Math.round(m.kcal)+' ккал, белки '+Math.round(m.p)+' г. Вода: '+Math.round(waterToday())+' мл. Тренировки: '+(ex||'нет записей')+'.';
+          }
+          var RULE=' Оценивай только по данным, ничего не выдумывай. Не советуй есть меньше, худеть или пропускать приёмы пищи. Отсутствие записи не значит, что этого не было.';
+          function notes(){if(!S.notes||S.notes.d!==dayKey())S.notes={d:dayKey(),list:[]};return S.notes.list;}
+          function addNote(t){notes().unshift(String(t).slice(0,400));S.notes.list=S.notes.list.slice(0,8);save();renderHome();}
+          var pending=null,since=0,watching=false;
+          if(!S.seen){S.seen=Object.keys(parts());save();}
+          function watch(){
+            if(document.hidden||watching||S.watchOff||!S.ai.key)return;
+            var o=parts(),fresh=Object.keys(o).filter(function(k){return S.seen.indexOf(k)<0;});
+            if(!fresh.length){pending=null;return;}
+            if(fresh.join()!==pending){pending=fresh.join();since=Date.now();return;}
+            if(Date.now()-since<15000)return;
+            watching=true;S.seen=S.seen.concat(fresh).slice(-200);save();
+            ask(aiSystem()+RULE,[{role:'user',content:summary()+' Только что добавлено: '+fresh.map(function(k){return o[k];}).join('; ')+'. Дай мини-ответ на новое: до двух коротких предложений.'}])
+            .then(function(a){addNote(a);toast('DeepSeek ответил 💬');},function(e){toast('DeepSeek: '+e.message);})
+            .then(function(){watching=false;});
+          }
+          setInterval(watch,3000);
+          function dayReport(b){
+            if(!S.ai.key)return toast('Сначала укажи API-ключ в «Ещё»');
+            b.disabled=true;b.textContent='Смотрю данные…';
+            ask(aiSystem()+RULE,[{role:'user',content:summary()+' Подведи итог дня: по одной короткой строке про сон, еду, воду, тренировку и вес, потом один совет.'}])
+            .then(addNote,function(e){toast('DeepSeek: '+e.message);renderHome();});
+          }
+          function watchCard(before){
+            var old=document.querySelector('.vf-watch');if(old)old.remove();
+            var c=document.createElement('div');c.className='card vf-watch';
+            c.innerHTML='<h2 class="card-title"><span class="dot"></span>DeepSeek следит за днём</h2>'+
+              (notes().length?notes().slice(0,3).map(function(t){return '<div class="msg ai" style="margin-bottom:8px;white-space:pre-line">'+esc(t)+'</div>';}).join(''):'<div class="muted">Запиши сон, еду, вес или подход, и здесь появится короткий ответ.</div>')+
+              '<button class="btn wide" data-r>Итог дня</button><button class="btn ghost wide" data-t style="margin-top:8px">Авто-ответы: '+(S.watchOff?'выкл':'вкл')+'</button>';
+            c.querySelector('[data-r]').onclick=function(){dayReport(this);};
+            c.querySelector('[data-t]').onclick=function(){S.watchOff=!S.watchOff;if(!S.watchOff)S.seen=Object.keys(parts());save();renderHome();};
+            before.parentNode.insertBefore(c,before);
+          }
 
           /* ---- widgets sync ---- */
           var sent='';
