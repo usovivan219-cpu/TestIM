@@ -2016,7 +2016,8 @@ jobs:
               }
           }
           EOF
-
+      - name: Addon
+        run: python3 vf_addon.py
       - name: Permanent signing key
         run: |
           if [ ! -f vanyafit.keystore ]; then
